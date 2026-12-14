@@ -1,0 +1,221 @@
+package com.olaha.service.companion
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CompanionSettingsValidatorTest {
+
+    private fun validDraft() = CompanionSettingsDraft(
+        samplerEnabled = true,
+        sampleIntervalMs = "5000",
+        fullSnapshotEvery = "120",
+        queueCapMb = "500",
+        fsyncOnAppend = true,
+        evictionAllowed = true,
+        syncEnabled = true,
+        relayHost = "relay.example.com",
+        relayPort = "443",
+        relayTls = true,
+        phoneIdHex = "ffeeddccbbaa99887766554433221100",
+        syncDeleteOnUnverifiedAck = false
+    )
+
+    @Test
+    fun validDraftProducesConfig() {
+        val result = CompanionSettingsValidator.validate(validDraft())
+
+        assertTrue(result.errors.toString(), result.isValid)
+        assertTrue(result.warnings.isEmpty())
+        val config = result.config!!
+        assertTrue(config.enabled)
+        assertEquals(5_000L, config.sampleIntervalMs)
+        assertEquals(120, config.fullSnapshotEvery)
+        assertEquals(500L * 1024 * 1024, config.queueCapBytes)
+        assertTrue(config.fsyncOnAppend)
+        assertTrue(config.evictionAllowed)
+        assertTrue(config.syncEnabled)
+        assertEquals("relay.example.com", config.relayHost)
+        assertEquals(443, config.relayPort)
+        assertTrue(config.relayTls)
+        assertEquals("ffeeddccbbaa99887766554433221100", config.phoneIdHex)
+        assertFalse(config.syncDeleteOnUnverifiedAck)
+    }
+
+    @Test
+    fun sampleIntervalMustBePositive() {
+        assertError(
+            CompanionSettingsField.SAMPLE_INTERVAL,
+            validDraft().copy(sampleIntervalMs = "0")
+        )
+        assertError(
+            CompanionSettingsField.SAMPLE_INTERVAL,
+            validDraft().copy(sampleIntervalMs = "-5")
+        )
+    }
+
+    @Test
+    fun sampleIntervalMustBeNumericAndWithinBounds() {
+        assertError(
+            CompanionSettingsField.SAMPLE_INTERVAL,
+            validDraft().copy(sampleIntervalMs = "abc")
+        )
+        assertError(
+            CompanionSettingsField.SAMPLE_INTERVAL,
+            validDraft().copy(sampleIntervalMs = "")
+        )
+        assertError(
+            CompanionSettingsField.SAMPLE_INTERVAL,
+            validDraft().copy(sampleIntervalMs = (CompanionConfig.MIN_SAMPLE_INTERVAL_MS - 1).toString())
+        )
+        assertError(
+            CompanionSettingsField.SAMPLE_INTERVAL,
+            validDraft().copy(sampleIntervalMs = (CompanionConfig.MAX_SAMPLE_INTERVAL_MS + 1).toString())
+        )
+    }
+
+    @Test
+    fun fullRefreshMayBeZeroButNotNegative() {
+        val disabled = CompanionSettingsValidator.validate(validDraft().copy(fullSnapshotEvery = "0"))
+        assertTrue(disabled.isValid)
+        assertEquals(0, disabled.config!!.fullSnapshotEvery)
+
+        assertError(
+            CompanionSettingsField.FULL_SNAPSHOT_EVERY,
+            validDraft().copy(fullSnapshotEvery = "-1")
+        )
+        assertError(
+            CompanionSettingsField.FULL_SNAPSHOT_EVERY,
+            validDraft().copy(fullSnapshotEvery = "many")
+        )
+    }
+
+    @Test
+    fun queueCapMustBePositiveAndConvertMegabytesToBytes() {
+        val halfMeg = CompanionSettingsValidator.validate(validDraft().copy(queueCapMb = "0.5"))
+        assertTrue(halfMeg.isValid)
+        assertEquals(512L * 1024, halfMeg.config!!.queueCapBytes)
+
+        assertError(CompanionSettingsField.QUEUE_CAP, validDraft().copy(queueCapMb = "0"))
+        assertError(CompanionSettingsField.QUEUE_CAP, validDraft().copy(queueCapMb = "-1"))
+        assertError(CompanionSettingsField.QUEUE_CAP, validDraft().copy(queueCapMb = "abc"))
+        assertError(CompanionSettingsField.QUEUE_CAP, validDraft().copy(queueCapMb = "9000"))
+    }
+
+    @Test
+    fun relayHostIsRequiredWhenSyncIsEnabled() {
+        assertError(
+            CompanionSettingsField.RELAY_HOST,
+            validDraft().copy(relayHost = "   ")
+        )
+        val syncOff = CompanionSettingsValidator.validate(
+            validDraft().copy(syncEnabled = false, relayHost = "")
+        )
+        assertTrue(syncOff.isValid)
+        assertEquals("", syncOff.config!!.relayHost)
+    }
+
+    @Test
+    fun portMustBeInRangeWhenSyncIsEnabled() {
+        assertError(CompanionSettingsField.RELAY_PORT, validDraft().copy(relayPort = "0"))
+        assertError(CompanionSettingsField.RELAY_PORT, validDraft().copy(relayPort = "65536"))
+        assertError(CompanionSettingsField.RELAY_PORT, validDraft().copy(relayPort = "abc"))
+        assertError(CompanionSettingsField.RELAY_PORT, validDraft().copy(relayPort = ""))
+    }
+
+    @Test
+    fun blankPortIsAllowedWhenSyncIsDisabled() {
+        val result = CompanionSettingsValidator.validate(
+            validDraft().copy(syncEnabled = false, relayPort = "")
+        )
+        assertTrue(result.errors.toString(), result.isValid)
+        assertEquals(0, result.config!!.relayPort)
+    }
+
+    @Test
+    fun portIsStillValidatedWhenSyncIsDisabledButTextIsPresent() {
+        assertError(
+            CompanionSettingsField.RELAY_PORT,
+            validDraft().copy(syncEnabled = false, relayPort = "70000")
+        )
+    }
+
+    @Test
+    fun phoneIdProblemsAreWarningsNotErrors() {
+        val malformed = CompanionSettingsValidator.validate(
+            validDraft().copy(phoneIdHex = "not-hex")
+        )
+        assertTrue(malformed.isValid)
+        assertNotNull(malformed.config)
+        assertTrue(malformed.warnings.containsKey(CompanionSettingsField.PHONE_ID))
+
+        val missing = CompanionSettingsValidator.validate(validDraft().copy(phoneIdHex = ""))
+        assertTrue(missing.isValid)
+        assertTrue(missing.warnings.containsKey(CompanionSettingsField.PHONE_ID))
+
+        val missingSyncOff = CompanionSettingsValidator.validate(
+            validDraft().copy(syncEnabled = false, phoneIdHex = "")
+        )
+        assertFalse(missingSyncOff.warnings.containsKey(CompanionSettingsField.PHONE_ID))
+    }
+
+    @Test
+    fun syncWithPipelineDisabledIsAWarningOnly() {
+        val result = CompanionSettingsValidator.validate(validDraft().copy(samplerEnabled = false))
+        assertTrue(result.isValid)
+        assertTrue(result.warnings.containsKey(CompanionSettingsField.SYNC))
+        assertFalse(result.config!!.enabled)
+        assertTrue(result.config!!.syncEnabled)
+    }
+
+    @Test
+    fun baseConfigKeepsFieldsTheFormDoesNotEdit() {
+        val base = CompanionConfig(
+            syncBatchMaxRecords = 7,
+            syncBatchMaxBytes = 8_192,
+            syncPollIntervalMs = 1_234,
+            phoneIdHex = "00112233445566778899aabbccddeeff"
+        )
+        val result = CompanionSettingsValidator.validate(
+            validDraft().copy(phoneIdHex = base.phoneIdHex),
+            base
+        )
+        assertTrue(result.isValid)
+        val config = result.config!!
+        assertEquals(7, config.syncBatchMaxRecords)
+        assertEquals(8_192L, config.syncBatchMaxBytes)
+        assertEquals(1_234L, config.syncPollIntervalMs)
+        assertEquals(base.phoneIdHex, config.phoneIdHex)
+    }
+
+    @Test
+    fun dangerousDeleteFlagIsPersistedOnlyWhenChecked() {
+        val off = CompanionSettingsValidator.validate(validDraft())
+        assertFalse(off.config!!.syncDeleteOnUnverifiedAck)
+
+        val on = CompanionSettingsValidator.validate(
+            validDraft().copy(syncDeleteOnUnverifiedAck = true)
+        )
+        assertTrue(on.config!!.syncDeleteOnUnverifiedAck)
+    }
+
+    @Test
+    fun invalidDraftHasNoConfig() {
+        val result = CompanionSettingsValidator.validate(validDraft().copy(sampleIntervalMs = "0"))
+        assertFalse(result.isValid)
+        assertNull(result.config)
+    }
+
+    private fun assertError(field: CompanionSettingsField, draft: CompanionSettingsDraft) {
+        val result = CompanionSettingsValidator.validate(draft)
+        assertFalse("expected $field to be invalid", result.isValid)
+        assertTrue(
+            "expected an error for $field, got ${result.errors}",
+            result.errors.containsKey(field)
+        )
+        assertNull(result.config)
+    }
+}

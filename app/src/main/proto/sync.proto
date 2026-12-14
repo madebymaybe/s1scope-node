@@ -1,0 +1,215 @@
+// Versioned transport contract for opaque scooter-to-phone telemetry.
+// Payloads are end-to-end encrypted by the sender; the relay must not parse
+// their contents. This schema defines framing only, not cryptographic encoding.
+//
+// Relay trust model (ADR-0004): the relay is routing-only. It may route, store
+// opaque ciphertext, deduplicate exact retries, and enforce TTL/quota, but it is
+// untrusted for acknowledgement authenticity, deletion authorization, and loss
+// assertion. Fields marked "pending security review" are placeholders: no
+// algorithm, key derivation, nonce scheme, or tag construction is chosen here.
+syntax = "proto3";
+
+package ola.sync.v1;
+
+option java_package = "com.olaha.sync.v1";
+option java_multiple_files = true;
+
+service ScooterRelay {
+  // The scooter initiates and maintains this stream. Relays must never connect
+  // to the scooter's local API.
+  rpc Connect(stream ScooterFrame) returns (stream ScooterCommand);
+}
+
+service PhoneRelay {
+  // The phone reconnects to fetch queued ciphertext and acknowledge storage.
+  rpc Connect(stream PhoneFrame) returns (stream PhoneDelivery);
+}
+
+// Used only on the local scooter network during physical QR pairing.
+service LocalPairing {
+  rpc Pair(stream PairingFrame) returns (stream PairingFrame);
+}
+
+message PairingFrame {
+  oneof frame {
+    PairStart start = 1;
+    PairChallenge challenge = 2;
+    PairComplete complete = 3;
+    PairResult result = 4;
+  }
+}
+
+message PairStart {
+  bytes scooter_id = 1;
+  bytes phone_id = 2;
+  bytes phone_identity_public_key = 3;
+  bytes phone_ephemeral_public_key = 4;
+  bytes token_commitment = 5;
+}
+
+message PairChallenge {
+  bytes scooter_ephemeral_public_key = 1;
+  bytes nonce = 2;
+  bytes confirmation_tag = 3;
+}
+
+message PairComplete {
+  bytes nonce = 1;
+  bytes confirmation_tag = 2;
+}
+
+message PairResult {
+  bool paired = 1;
+  string error_code = 2;
+}
+
+message ScooterFrame {
+  oneof frame {
+    ScooterHello hello = 1;
+    RelayAuthentication authentication = 2;
+    RegisterPhone register_phone = 3;
+    RevokePhone revoke_phone = 4;
+    EncryptedBatch batch = 5;
+  }
+}
+
+message ScooterHello {
+  uint32 protocol_version = 1;
+  bytes scooter_id = 2;
+  bytes identity_public_key = 3;
+}
+
+// Device-to-relay stream authentication. This proves device identity to the
+// relay for routing only; it is not the phone's end-to-end acknowledgement
+// authentication to the scooter and confers no deletion or loss authority.
+// Construction is pending security review.
+message RelayAuthentication {
+  bytes challenge_response_nonce = 1;
+  bytes confirmation_tag = 2;
+}
+
+// Routing authorization only: controls which phone may fetch ciphertext. It
+// does not authorize deletion and does not let the relay assert loss.
+message RegisterPhone {
+  bytes phone_id = 1;
+  bytes phone_identity_public_key = 2;
+}
+
+// Scooter-authorized removal from the routing and reclaim-watermark set. The
+// scooter is the authority; the relay only records the change.
+message RevokePhone {
+  bytes phone_id = 1;
+}
+
+message EncryptedBatch {
+  // Stable across retries and scoped to one (scooter_id, phone_id) envelope.
+  // Relay deduplication is (scooter_id, phone_id, batch_id): never reuse a
+  // batch_id for a different phone or different content.
+  bytes batch_id = 1;
+  // Must equal the authenticated scooter identity.
+  bytes scooter_id = 2;
+  // Recipient phone; must be registered for this scooter. Part of the routing
+  // and deduplication scope together with batch_id.
+  bytes phone_id = 3;
+  uint64 first_sequence = 4;
+  uint64 last_sequence = 5;
+  bytes ciphertext = 6;      // Opaque authenticated-encryption envelope.
+  uint32 envelope_version = 7;
+  // BATCH_KIND_GAP carries scooter-authenticated gap records: those are the
+  // only terminal loss assertion. The relay never sets or interprets kind.
+  BatchKind kind = 8;
+}
+
+enum BatchKind {
+  BATCH_KIND_UNSPECIFIED = 0;
+  BATCH_KIND_TELEMETRY = 1;
+  // Contains scooter-authenticated gap records: the only terminal loss
+  // assertion in the protocol.
+  BATCH_KIND_GAP = 2;
+}
+
+message ScooterCommand {
+  oneof command {
+    RelayChallenge challenge = 1;
+    RelayStored relay_stored = 2;
+    // Advisory unless ack_authenticator verifies at the scooter.
+    PhoneStored phone_stored = 3;
+    PhoneRegistrationResult phone_registration = 4;
+  }
+}
+
+message RelayChallenge {
+  bytes relay_id = 1;
+  bytes challenge = 2;
+}
+
+message PhoneRegistrationResult {
+  bytes phone_id = 1;
+  bool registered = 2;
+  string error_code = 3;
+}
+
+// Relay receipt only: the relay durably stored the ciphertext. It is not a
+// phone acknowledgement and never authorizes deletion.
+message RelayStored {
+  bytes batch_id = 1;
+  uint64 accepted_at_unix_ms = 2;
+}
+
+message PhoneStored {
+  // Phone identity this forwarded cursor belongs to.
+  bytes phone_id = 1;
+  // Relay-forwarded cursor. Advisory only unless ack_authenticator verifies:
+  // it must not authorize deletion or advance the reclaim watermark.
+  uint64 through_sequence = 2;
+  // Forwarded byte-identically from StoredAck.ack_authenticator. The relay must
+  // not synthesize or modify it. Pending security review: end-to-end
+  // authenticator construction, key derivation, nonce/anti-replay, and tag are
+  // not chosen here.
+  bytes ack_authenticator = 3;
+}
+
+message PhoneFrame {
+  oneof frame {
+    PhoneHello hello = 1;
+    RelayAuthentication authentication = 2;
+    StoredAck stored_ack = 3;
+  }
+}
+
+message PhoneHello {
+  uint32 protocol_version = 1;
+  bytes phone_id = 2;
+  bytes identity_public_key = 3;
+}
+
+message StoredAck {
+  bytes scooter_id = 1;
+  uint64 through_sequence = 2;
+  // Pending security review: end-to-end authenticator proving this ack came
+  // from the phone and binding (scooter_id, phone_id, through_sequence). The
+  // relay forwards it opaquely and must not synthesize it. Algorithm, key
+  // derivation, nonce/anti-replay, and tag construction are not chosen here.
+  bytes ack_authenticator = 3;
+}
+
+message PhoneDelivery {
+  oneof delivery {
+    EncryptedBatch batch = 1;
+    // Advisory only; never terminates loss or advances a cursor.
+    DeliveryGap gap = 2;
+    RelayChallenge challenge = 3;
+  }
+}
+
+// Advisory only (ADR-0004). A relay gap never advances a cursor or watermark,
+// never authorizes deletion, and never asserts terminal loss. Only a
+// scooter-authenticated gap record inside BATCH_KIND_GAP is terminal.
+message DeliveryGap {
+  bytes scooter_id = 1;
+  uint64 first_missing_sequence = 2;
+  uint64 last_missing_sequence = 3;
+  // Relay reason vocabulary (for example relay_ttl_expired or
+  // relay_not_received). Advisory even when unrecognized; never terminal.
+  string reason = 4;
+}

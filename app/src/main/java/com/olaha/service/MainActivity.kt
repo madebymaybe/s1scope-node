@@ -1,0 +1,514 @@
+package com.olaha.service
+
+import android.app.Activity
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Typeface
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.text.InputType
+import android.view.Gravity
+import android.view.View
+import android.widget.Button
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import androidx.core.content.ContextCompat
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.MultiFormatWriter
+import com.google.zxing.common.BitMatrix
+import com.olaha.service.companion.CompanionConfig
+import com.olaha.service.companion.CompanionConfigStore
+import com.olaha.service.companion.CompanionSettingsDraft
+import com.olaha.service.companion.CompanionSettingsField
+import com.olaha.service.companion.CompanionSettingsValidator
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import kotlin.math.roundToInt
+
+class MainActivity : Activity() {
+    private val statusHandler = Handler(Looper.getMainLooper())
+    private lateinit var companionConfig: CompanionConfig
+
+    private lateinit var statusText: TextView
+    private lateinit var phoneIdValue: TextView
+    private lateinit var applyResult: TextView
+
+    private lateinit var samplerEnabledCheck: CheckBox
+    private lateinit var sampleIntervalInput: EditText
+    private lateinit var sampleIntervalError: TextView
+    private lateinit var fullRefreshInput: EditText
+    private lateinit var fullRefreshError: TextView
+    private lateinit var queueCapInput: EditText
+    private lateinit var queueCapError: TextView
+    private lateinit var fsyncCheck: CheckBox
+    private lateinit var evictionCheck: CheckBox
+
+    private lateinit var syncEnabledCheck: CheckBox
+    private lateinit var relayHostInput: EditText
+    private lateinit var relayHostError: TextView
+    private lateinit var relayPortInput: EditText
+    private lateinit var relayPortError: TextView
+    private lateinit var relayTlsCheck: CheckBox
+    private lateinit var phoneIdError: TextView
+    private lateinit var syncWarning: TextView
+    private lateinit var deleteUnverifiedCheck: CheckBox
+
+    private val statusTick = object : Runnable {
+        override fun run() {
+            refreshCompanionStatus()
+            statusHandler.postDelayed(this, STATUS_REFRESH_MS)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        ContextCompat.startForegroundService(this, Intent(this, TelemetryService::class.java))
+        companionConfig = CompanionConfigStore(this).load()
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(24, 24, 24, 24)
+        }
+        root.addView(pairingSection())
+        root.addView(divider())
+        root.addView(statusSection())
+        root.addView(divider())
+        root.addView(settingsSection())
+        setContentView(ScrollView(this).apply { addView(root) })
+    }
+
+    override fun onResume() {
+        super.onResume()
+        companionConfig = CompanionConfigStore(this).load()
+        refreshCompanionStatus()
+        statusHandler.postDelayed(statusTick, STATUS_REFRESH_MS)
+    }
+
+    override fun onPause() {
+        statusHandler.removeCallbacks(statusTick)
+        super.onPause()
+    }
+
+    // --- Home Assistant pairing (unchanged) ------------------------------
+
+    private fun pairingSection(): View {
+        val pairingCode = TelemetryService.pairingCode(this)
+        val host = localIpv4Address()
+        val apiKey = TelemetryService.apiKey(this)
+        val qrSize = (720 * 0.35).roundToInt()
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val qrPayload = if (host.isBlank()) {
+            "ola-scooter://pair?v=1&port=8765&code=$pairingCode"
+        } else {
+            "ola-scooter://pair?v=1&host=$host&port=8765&code=$pairingCode"
+        }
+        layout.addView(TextView(this).apply {
+            text = buildString {
+                appendLine("OlaHA Telemetry Service")
+                appendLine("Version ${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})")
+                appendLine()
+                appendLine("Service status: running")
+                appendLine("API host: ${host.ifBlank { "discover via mDNS" }}")
+                appendLine("API port: 8765")
+                appendLine()
+                appendLine("Home Assistant pairing code:")
+                appendLine(pairingCode)
+                appendLine()
+                appendLine("Open Home Assistant and add OlaHA Telemetry Service.")
+                appendLine("Use mDNS discovery, then enter this code.")
+                appendLine()
+                appendLine("API key fallback:")
+                append(apiKey)
+            }
+            textSize = 14f
+            setTextIsSelectable(true)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        layout.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(qrSize, LinearLayout.LayoutParams.WRAP_CONTENT)
+            addView(ImageView(this@MainActivity).apply {
+                setImageBitmap(qrBitmap(qrPayload, qrSize))
+                contentDescription = "Home Assistant pairing QR code"
+                layoutParams = LinearLayout.LayoutParams(qrSize, qrSize)
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = "Scan for pairing"
+                textSize = 11f
+                gravity = Gravity.CENTER
+                setPadding(0, 8, 0, 0)
+            })
+        })
+        return layout
+    }
+
+    // --- companion live status ------------------------------------------
+
+    private fun statusSection(): LinearLayout {
+        val group = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        group.addView(sectionTitle("Companion live status"))
+        statusText = TextView(this).apply {
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+            setBackgroundColor(0xFFF2F2F2.toInt())
+            setPadding(16, 16, 16, 16)
+            text = "Waiting for the telemetry service..."
+        }
+        group.addView(statusText)
+        return group
+    }
+
+    private fun refreshCompanionStatus() {
+        if (!::statusText.isInitialized) return
+        val sampler = TelemetryService.currentCompanionStatus()
+        val queue = TelemetryService.currentQueueStatus()
+        val sync = TelemetryService.currentSyncStatus()
+        val config = companionConfig
+        statusText.text = buildString {
+            append("Pipeline: ").append(if (config.enabled) "enabled" else "disabled")
+            append("    Sync: ").append(if (config.syncEnabled) "enabled" else "disabled")
+            appendLine()
+            append("Relay: ").append(relayLabel(config))
+            appendLine()
+            appendLine()
+            appendLine("Sampler")
+            if (sampler == null) {
+                appendLine("  not running (pipeline disabled or starting)")
+            } else {
+                appendLine("  running: ${yesNo(sampler.running)}")
+                appendLine("  last sample: ${formatTime(sampler.lastSampleWallClockMillis)}    last sequence: ${sampler.lastSequence ?: "-"}")
+                appendLine("  queue depth: ${sampler.queueDepth}    stored: ${sampler.samplesStored}    dropped: ${sampler.samplesDropped}    failed: ${sampler.samplesFailed}")
+                appendLine("  consecutive failures: ${sampler.consecutiveFailures}")
+                appendLine("  last error: ${sampler.lastError ?: "none"}")
+            }
+            appendLine()
+            appendLine("Queue")
+            if (queue == null) {
+                appendLine("  not open")
+            } else {
+                appendLine("  used: ${formatMb(queue.bytes)}    records: ${queue.recordCount}    segments: ${queue.segmentCount}")
+                appendLine("  oldest age: ${formatAge(queue.oldestRecordAgeMillis)}    ack through: ${queue.ackThrough}")
+                appendLine("  newest sequence: ${queue.newestSequence}    append failures: ${queue.appendFailures}")
+                val gaps = queue.evictedRanges.size + queue.droppedRanges.size
+                appendLine("  gaps: $gaps (evicted ${queue.evictedRanges.size}, dropped ${queue.droppedRanges.size})")
+                appendLine("  pending gap: ${queue.pendingGap?.let { "${it.first}-${it.last}" } ?: "none"}")
+            }
+            appendLine()
+            appendLine("Sync")
+            if (sync == null) {
+                appendLine("  not running")
+            } else {
+                appendLine("  phase: ${sync.phase}    connected: ${yesNo(sync.connected)}    running: ${yesNo(sync.running)}")
+                appendLine("  uploaded through: ${sync.uploadedThrough}    acked through: ${sync.ackedThrough}")
+                appendLine("  batches: ${sync.batchesUploaded}    records: ${sync.recordsUploaded}    verified acks: ${sync.verifiedAcks}")
+                appendLine("  retained unverified acks: ${sync.retainedUnverifiedAcks}    deleted on unverified: ${sync.deletedOnUnverifiedAcks}")
+                appendLine("  consecutive failures: ${sync.consecutiveFailures}    retry in: ${sync.nextRetryInMs?.let { "${it} ms" } ?: "-"}")
+                appendLine("  pending batch: ${sync.pendingBatchBytes} bytes")
+                appendLine("  last error: ${sync.lastError ?: "none"}")
+            }
+        }
+    }
+
+    // --- companion settings ---------------------------------------------
+
+    private fun settingsSection(): LinearLayout {
+        val group = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        group.addView(sectionTitle("Companion pipeline settings"))
+        group.addView(bodyText(
+            "Separate from the Home Assistant pairing above. These values live in their own " +
+                "preferences and never change the HA API key or pairing state."
+        ))
+
+        group.addView(subTitle("Sampler"))
+        samplerEnabledCheck = addCheck(group, "Enable companion sampler", companionConfig.enabled)
+        addInput(
+            group,
+            "Sample interval (ms)",
+            companionConfig.sampleIntervalMs.toString(),
+            InputType.TYPE_CLASS_NUMBER
+        ).let { sampleIntervalInput = it.first; sampleIntervalError = it.second }
+        addInput(
+            group,
+            "Full refresh every N samples (0 = off)",
+            companionConfig.fullSnapshotEvery.toString(),
+            InputType.TYPE_CLASS_NUMBER
+        ).let { fullRefreshInput = it.first; fullRefreshError = it.second }
+        addInput(
+            group,
+            "Queue cap (MB)",
+            queueCapMbText(companionConfig.queueCapBytes),
+            InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+        ).let { queueCapInput = it.first; queueCapError = it.second }
+        fsyncCheck = addCheck(group, "fsync on append (durable, slower)", companionConfig.fsyncOnAppend)
+        evictionCheck = addCheck(
+            group,
+            "Allow eviction of old records when the queue is full",
+            companionConfig.evictionAllowed
+        )
+
+        group.addView(subTitle("Relay sync"))
+        syncEnabledCheck = addCheck(group, "Enable relay sync", companionConfig.syncEnabled)
+        addInput(group, "Relay host", companionConfig.relayHost)
+            .let { relayHostInput = it.first; relayHostError = it.second }
+        addInput(
+            group,
+            "Relay port",
+            if (companionConfig.relayPort == 0) "" else companionConfig.relayPort.toString(),
+            InputType.TYPE_CLASS_NUMBER
+        ).let { relayPortInput = it.first; relayPortError = it.second }
+        relayTlsCheck = addCheck(group, "Use TLS for the relay connection", companionConfig.relayTls)
+
+        group.addView(TextView(this).apply {
+            text = "Phone ID (read-only)"
+            textSize = 13f
+            setPadding(0, 12, 0, 4)
+        })
+        phoneIdValue = TextView(this).apply {
+            text = companionConfig.phoneIdHex.ifBlank { "not provisioned" }
+            textSize = 14f
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+        }
+        group.addView(phoneIdValue)
+        phoneIdError = addErrorView(group)
+        group.addView(bodyText("Provisioned by the companion/relay setup; not editable on the scooter."))
+
+        deleteUnverifiedCheck = addCheck(
+            group,
+            "DANGEROUS (dev): delete queue records on an unverified relay ack",
+            companionConfig.syncDeleteOnUnverifiedAck
+        )
+        deleteUnverifiedCheck.setTextColor(ERROR_COLOR)
+        group.addView(bodyText(
+            "Only for development. A malicious relay could then delete records the phone " +
+                "never stored (violates ADR-0004). Leave this off unless you know why you need it."
+        ))
+        syncWarning = addErrorView(group)
+
+        group.addView(Button(this).apply {
+            text = "Save / Apply companion settings"
+            setOnClickListener { applyCompanionSettings() }
+        })
+        applyResult = TextView(this).apply {
+            textSize = 13f
+            setPadding(0, 8, 0, 0)
+        }
+        group.addView(applyResult)
+        return group
+    }
+
+    private fun applyCompanionSettings() {
+        val validation = CompanionSettingsValidator.validate(currentDraft(), companionConfig)
+        bindMessage(sampleIntervalError, validation.errors[CompanionSettingsField.SAMPLE_INTERVAL])
+        bindMessage(fullRefreshError, validation.errors[CompanionSettingsField.FULL_SNAPSHOT_EVERY])
+        bindMessage(queueCapError, validation.errors[CompanionSettingsField.QUEUE_CAP])
+        bindMessage(relayHostError, validation.errors[CompanionSettingsField.RELAY_HOST])
+        bindMessage(relayPortError, validation.errors[CompanionSettingsField.RELAY_PORT])
+        bindMessage(
+            phoneIdError,
+            validation.errors[CompanionSettingsField.PHONE_ID],
+            validation.warnings[CompanionSettingsField.PHONE_ID]
+        )
+        bindMessage(
+            syncWarning,
+            validation.errors[CompanionSettingsField.SYNC],
+            validation.warnings[CompanionSettingsField.SYNC]
+        )
+
+        val config = validation.config
+        if (config == null) {
+            applyResult.setTextColor(ERROR_COLOR)
+            applyResult.text = "Not saved: fix the highlighted fields."
+            return
+        }
+        CompanionConfigStore(this).save(config)
+        companionConfig = config
+        phoneIdValue.text = config.phoneIdHex.ifBlank { "not provisioned" }
+        // Restarts only the companion child jobs; HA telemetry keeps running.
+        startService(
+            Intent(this, TelemetryService::class.java)
+                .setAction(TelemetryService.ACTION_RESTART_COMPANION)
+        )
+        applyResult.setTextColor(SUCCESS_COLOR)
+        applyResult.text = "Saved. Companion pipeline restarting (Home Assistant is not interrupted)."
+        refreshCompanionStatus()
+    }
+
+    private fun currentDraft(): CompanionSettingsDraft = CompanionSettingsDraft(
+        samplerEnabled = samplerEnabledCheck.isChecked,
+        sampleIntervalMs = sampleIntervalInput.text.toString(),
+        fullSnapshotEvery = fullRefreshInput.text.toString(),
+        queueCapMb = queueCapInput.text.toString(),
+        fsyncOnAppend = fsyncCheck.isChecked,
+        evictionAllowed = evictionCheck.isChecked,
+        syncEnabled = syncEnabledCheck.isChecked,
+        relayHost = relayHostInput.text.toString(),
+        relayPort = relayPortInput.text.toString(),
+        relayTls = relayTlsCheck.isChecked,
+        phoneIdHex = companionConfig.phoneIdHex,
+        syncDeleteOnUnverifiedAck = deleteUnverifiedCheck.isChecked
+    )
+
+    // --- small view helpers ---------------------------------------------
+
+    private fun sectionTitle(value: String): TextView =
+        TextView(this).apply {
+            text = value
+            textSize = 18f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, 16, 0, 8)
+        }
+
+    private fun subTitle(value: String): TextView =
+        TextView(this).apply {
+            text = value
+            textSize = 15f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, 16, 0, 4)
+        }
+
+    private fun bodyText(value: String): TextView =
+        TextView(this).apply {
+            text = value
+            textSize = 12f
+            setPadding(0, 4, 0, 4)
+        }
+
+    private fun divider(): View =
+        View(this).apply {
+            setBackgroundColor(0xFFDDDDDD.toInt())
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                1
+            ).apply { topMargin = 12; bottomMargin = 4 }
+        }
+
+    private fun addCheck(parent: LinearLayout, label: String, checked: Boolean): CheckBox =
+        CheckBox(this).apply {
+            text = label
+            isChecked = checked
+            textSize = 13f
+        }.also { parent.addView(it) }
+
+    private fun addInput(
+        parent: LinearLayout,
+        label: String,
+        value: String,
+        inputType: Int = InputType.TYPE_CLASS_TEXT
+    ): Pair<EditText, TextView> {
+        parent.addView(TextView(this).apply {
+            text = label
+            textSize = 13f
+            setPadding(0, 12, 0, 4)
+        })
+        val input = EditText(this).apply {
+            setText(value)
+            this.inputType = inputType
+            textSize = 14f
+            setSingleLine()
+        }
+        parent.addView(input)
+        return input to addErrorView(parent)
+    }
+
+    private fun addErrorView(parent: LinearLayout): TextView =
+        TextView(this).apply {
+            textSize = 12f
+            visibility = View.GONE
+        }.also { parent.addView(it) }
+
+    private fun bindMessage(view: TextView, error: String?, warning: String? = null) {
+        when {
+            error != null -> {
+                view.text = error
+                view.setTextColor(ERROR_COLOR)
+                view.visibility = View.VISIBLE
+            }
+            warning != null -> {
+                view.text = warning
+                view.setTextColor(WARNING_COLOR)
+                view.visibility = View.VISIBLE
+            }
+            else -> {
+                view.text = ""
+                view.visibility = View.GONE
+            }
+        }
+    }
+
+    // --- formatting ------------------------------------------------------
+
+    private fun yesNo(value: Boolean): String = if (value) "yes" else "no"
+
+    private fun relayLabel(config: CompanionConfig): String {
+        val host = config.relayHost.ifBlank { "(not set)" }
+        val port = if (config.relayPort == 0) "-" else config.relayPort.toString()
+        return "$host:$port (${if (config.relayTls) "TLS" else "plaintext"})"
+    }
+
+    private fun queueCapMbText(bytes: Long): String {
+        val mb = bytes / (1024.0 * 1024.0)
+        return String.format(Locale.US, "%.2f", mb).trimEnd('0').trimEnd('.')
+    }
+
+    private fun formatMb(bytes: Long): String =
+        String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+
+    private fun formatTime(millis: Long?): String =
+        millis?.let {
+            Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).format(TIME_FORMAT)
+        } ?: "-"
+
+    private fun formatAge(millis: Long?): String {
+        if (millis == null) return "-"
+        val seconds = millis / 1000
+        return when {
+            seconds < 60 -> "${seconds}s"
+            seconds < 3600 -> "${seconds / 60}m ${seconds % 60}s"
+            else -> "${seconds / 3600}h ${(seconds % 3600) / 60}m"
+        }
+    }
+
+    private fun localIpv4Address(): String =
+        runCatching {
+            NetworkInterface.getNetworkInterfaces().toList()
+                .flatMap { it.inetAddresses.toList() }
+                .filterIsInstance<Inet4Address>()
+                .firstOrNull { !it.isLoopbackAddress && it.isSiteLocalAddress }
+                ?.hostAddress
+        }.getOrNull() ?: ""
+
+    private fun qrBitmap(value: String, size: Int): Bitmap {
+        val matrix: BitMatrix = MultiFormatWriter().encode(
+            value, BarcodeFormat.QR_CODE, size, size
+        )
+        return Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888).also { bitmap ->
+            for (x in 0 until size) {
+                for (y in 0 until size) {
+                    bitmap.setPixel(x, y, if (matrix[x, y]) 0xff000000.toInt() else 0xffffffff.toInt())
+                }
+            }
+        }
+    }
+
+    companion object {
+        private const val STATUS_REFRESH_MS = 1_000L
+        private val TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.US)
+        private val ERROR_COLOR = 0xFFB00020.toInt()
+        private val WARNING_COLOR = 0xFFB26A00.toInt()
+        private val SUCCESS_COLOR = 0xFF2E7D32.toInt()
+    }
+}

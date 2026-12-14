@@ -1,0 +1,68 @@
+Ola Scooter Home Assistant Gateway
+Copyright (C) 2026 Sid and contributors
+
+This repository is licensed under the GNU General Public License, version 3.
+See LICENSE for the full text.
+
+Independent project
+-------------------
+This is an independent community interoperability project. It is not made,
+endorsed, sponsored, or supported by Ola Electric Mobility Ltd. "Ola" and "S1"
+are trademarks of their respective owner and are used only to describe
+interoperability. No Ola firmware, proprietary application code, or
+manufacturer assets are included.
+
+Derived work and credits
+------------------------
+This project builds on community reverse-engineering work that is itself
+licensed under GPL-3.0. The sources below are credited here and in the README.
+Both are GPL-3.0, which is why this project is GPL-3.0 as a whole; the combined
+work is distributed under GPL-3.0.
+
+1. Axiom - CAN bus telemetry, fault reader, and system tool for Ola scooters.
+   Author: Jacob Pitzel (pitzel)
+   Source: https://codeberg.org/pitzel/axiom
+   License: GNU General Public License v3.0
+
+   Used here:
+   - gateway/ola_gateway/can_database.json and
+     scooter-service/app/src/main/assets/can_database.json are byte-identical
+     to Axiom's app/src/main/assets/can_database.json (231,424 bytes). The
+     signal names, message IDs, bit lengths, scaling, and offsets in this
+     project's decoder come from that database.
+   - gateway/proto/wifican.proto is adapted from Axiom's
+     app/src/main/proto/wifican.proto: the same messages and RPCs,
+     reformatted, with the Go package option removed and an explicit
+     Register message added.
+
+   Changed here: this project only reads CAN frames. Axiom's ADB provisioning,
+   root access, SQLite access, write paths, and Compose UI are not included or
+   invoked.
+
+2. OpenDash - open-source replacement dashboard for Ola S1 scooters.
+   Author: Abhijith Vijayan (abhijithvijayan)
+   Source: https://github.com/abhijithvijayan/opendash
+   License: GNU General Public License v3.0
+
+   Used here:
+   - The wifican gRPC service on port 50005, its message set, and the approach
+     of streaming CAN frames over the scooter's local/IPv6 link were
+     established by the published OpenDash and Axiom work; this project
+     implements a read-only client for that interface.
+
+   No OpenDash Dart or Flutter source is copied into this repository. Changed
+   here: this project exposes a read-only HTTP API for Home Assistant. It does
+   not replace the dashboard, and it never sends commands to the scooter.
+
+Modifications statement
+-----------------------
+This is a new implementation in Python and Kotlin, written to be read-only.
+Compared with the upstream projects it has no ADB, shell, CAN-write,
+lock/unlock, or vehicle-control path. Both proto files are included so the wire
+format is documented: the write and ADB RPCs in the gateway copy are never
+called, and the Android copy omits them entirely.
+
+Redistribution
+--------------
+If you redistribute this repository or a build of it, keep this NOTICE and the
+GPL-3.0 LICENSE with it, and keep the upstream source links above.

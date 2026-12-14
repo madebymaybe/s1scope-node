@@ -1,0 +1,554 @@
+package com.olaha.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.os.IBinder
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import com.google.protobuf.Empty
+import com.olaha.protocol.ScooterId
+import com.olaha.service.companion.CompanionConfig
+import com.olaha.service.companion.CompanionConfigStore
+import com.olaha.service.companion.CompanionEncoding
+import com.olaha.service.companion.CompanionSampler
+import com.olaha.service.companion.CompanionSyncClient
+import com.olaha.service.companion.GrpcRelayTransport
+import com.olaha.service.companion.QueueRecordSource
+import com.olaha.service.companion.QueueStatus
+import com.olaha.service.companion.RecordQueue
+import com.olaha.service.companion.RelayTransport
+import com.olaha.service.companion.SnapshotStateStore
+import com.olaha.service.companion.SyncStateStore
+import com.olaha.service.companion.SyncStatus
+import io.grpc.ManagedChannel
+import io.grpc.okhttp.OkHttpChannelBuilder
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import wifican.WifiCanRpcGrpcKt
+import java.util.concurrent.TimeUnit
+
+class TelemetryService : Service() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val state = StateStore()
+    private val snapshots = SnapshotStateStore()
+    private lateinit var decoder: CanDecoder
+    private var api: ApiServer? = null
+    private var nsd: NsdAdvertiser? = null
+    private var channel: ManagedChannel? = null
+    private var pairingUsed = false
+    private val companionLock = Any()
+    /** Serializes companion start/restart so two restart requests cannot interleave. */
+    private val companionRestartMutex = Mutex()
+    @Volatile private var companionShutdown = false
+    @Volatile private var companionQueue: RecordQueue? = null
+    @Volatile private var companionSampler: CompanionSampler? = null
+    @Volatile private var companionSync: CompanionSyncClient? = null
+    @Volatile private var companionTransport: RelayTransport? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        current = this
+        decoder = CanDecoder(this)
+        state.restoreDisplaySoc(
+            getSharedPreferences(PREFS, MODE_PRIVATE)
+                .takeIf { it.contains(KEY_DISPLAY_SOC) }
+                ?.getFloat(KEY_DISPLAY_SOC, Float.NaN)
+                ?.toDouble()
+        )
+        pairingUsed = getSharedPreferences(PREFS, MODE_PRIVATE)
+            .getBoolean(PAIRING_USED, false)
+        createChannel()
+        startForeground(NOTIFICATION_ID, notification())
+        api = ApiServer(
+            state = state,
+            apiKey = apiKey(this),
+            pairingCode = pairingCode(this),
+            pairingAlreadyUsed = { pairingUsed },
+            markPairingUsed = {
+                pairingUsed = true
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putBoolean(PAIRING_USED, true).apply()
+            },
+            onReady = { nsd = NsdAdvertiser(this).also { it.start() } },
+        ).also { it.start() }
+        scope.launch { collectCan() }
+        startCompanion()
+    }
+
+    /**
+     * Starts the optional companion pipeline. Any failure here is contained:
+     * Home Assistant telemetry and the CAN collector keep running.
+     *
+     * Queue recovery scans files, so it runs on the service's IO scope, never
+     * on the main thread that calls onCreate.
+     */
+    private fun startCompanion() {
+        scope.launch {
+            companionRestartMutex.withLock { startCompanionNow() }
+        }
+    }
+
+    private suspend fun startCompanionNow() {
+        snapshots.captureFrom(state)
+        val store = try {
+            CompanionConfigStore(this)
+        } catch (error: Exception) {
+            Log.w(TAG, "companion configuration unreadable", error)
+            return
+        }
+        val config = try {
+            store.load()
+        } catch (error: Exception) {
+            Log.w(TAG, "companion configuration unreadable", error)
+            return
+        }
+        if (!config.enabled) return
+        try {
+            val queue = RecordQueue(
+                directory = java.io.File(filesDir, "companion/queue"),
+                scooterId = store.scooterId(),
+                capBytes = config.queueCapBytes,
+                evictionAllowed = config.evictionAllowed,
+                fsyncOnAppend = config.fsyncOnAppend
+            )
+            val sampler = CompanionSampler(
+                snapshots = snapshots,
+                sink = queue,
+                config = { config }
+            )
+            val shutdown = synchronized(companionLock) {
+                if (companionShutdown) {
+                    true
+                } else {
+                    companionQueue = queue
+                    companionSampler = sampler
+                    false
+                }
+            }
+            if (shutdown) {
+                queue.close()
+                return
+            }
+            sampler.start(scope)
+            startRelaySync(config, store, queue)
+            if (companionShutdown) {
+                // onDestroy ran while this restart was in flight: undo it.
+                stopCompanionJobs()
+                return
+            }
+            Log.i(TAG, "companion pipeline started (${config.sampleIntervalMs} ms cadence)")
+        } catch (error: Exception) {
+            Log.w(TAG, "companion pipeline failed to start; telemetry continues", error)
+        }
+    }
+
+    /**
+     * Stops only the companion children (sampler, queue, sync, transport) and
+     * leaves the foreground service, the CAN collector and the Home Assistant
+     * API untouched.
+     */
+    private fun stopCompanionJobs() {
+        val sampler: CompanionSampler?
+        val queue: RecordQueue?
+        val sync: CompanionSyncClient?
+        val transport: RelayTransport?
+        synchronized(companionLock) {
+            sampler = companionSampler
+            companionSampler = null
+            queue = companionQueue
+            companionQueue = null
+            sync = companionSync
+            companionSync = null
+            transport = companionTransport
+            companionTransport = null
+        }
+        sync?.stop()
+        transport?.close()
+        sampler?.stop()
+        queue?.close()
+    }
+
+    /**
+     * Starts the outbound relay sync client next to the sampler. It never
+     * listens: the scooter only dials the configured relay. Disabled unless
+     * `syncEnabled` and the relay endpoint plus phone id are configured.
+     */
+    private fun startRelaySync(
+        config: CompanionConfig,
+        store: CompanionConfigStore,
+        queue: RecordQueue
+    ) {
+        if (!config.syncEnabled) return
+        val phoneId = config.phoneIdBytes()
+        if (config.relayHost.isBlank() || config.relayPort !in 1..65535 || phoneId == null) {
+            Log.w(TAG, "companion sync enabled but relay host/port/phone_id is not configured")
+            return
+        }
+        val scooterId = store.scooterId()
+        val transport = GrpcRelayTransport(config.relayHost, config.relayPort, config.relayTls)
+        val sync = CompanionSyncClient(
+            records = QueueRecordSource(queue),
+            state = SyncStateStore(
+                java.io.File(filesDir, "companion/sync"),
+                scooterId.toHex(),
+                CompanionEncoding.toHex(phoneId)
+            ),
+            transport = transport,
+            scooterId = scooterId,
+            config = { config }
+        )
+        synchronized(companionLock) {
+            if (companionShutdown) {
+                transport.close()
+                return
+            }
+            companionSync = sync
+            companionTransport = transport
+        }
+        if (!sync.start(scope)) {
+            Log.w(TAG, "companion sync did not start")
+        }
+    }
+
+    /** Companion sampler status, or null when the pipeline is disabled. */
+    fun companionStatus(): CompanionSampler.Status? = companionSampler?.status()
+
+    /** Durable queue status, or null when the pipeline is disabled. */
+    fun companionQueueStatus(): QueueStatus? = companionQueue?.status()
+
+    /** Relay sync status, or null when sync is not running. */
+    fun companionSyncStatus(): SyncStatus? = companionSync?.status()
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_RESTART_COMPANION) {
+            scope.launch {
+                companionRestartMutex.withLock {
+                    Log.i(TAG, "restarting companion pipeline only")
+                    stopCompanionJobs()
+                    startCompanionNow()
+                }
+            }
+        }
+        return START_STICKY
+    }
+
+    private fun createChannel() {
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(
+            NotificationChannel(CHANNEL, "OlaHA Telemetry Service", NotificationManager.IMPORTANCE_LOW)
+        )
+    }
+
+    private fun notification(): Notification =
+        NotificationCompat.Builder(this, CHANNEL)
+            .setContentTitle("OlaHA Telemetry Service")
+            .setContentText("Read-only scooter telemetry API on port 8765")
+            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setOngoing(true)
+            .build()
+
+    private suspend fun collectCan() {
+        while (scope.isActive) {
+            try {
+                channel = OkHttpChannelBuilder.forAddress("127.0.0.1", 50005)
+                    .usePlaintext()
+                    .keepAliveTime(30, TimeUnit.SECONDS)
+                    .build()
+                val stub = WifiCanRpcGrpcKt.WifiCanRpcCoroutineStub(channel!!)
+                state.updateCanRegistrationStatus("raw_dump")
+                state.connected = true
+                var count = 0
+                var second = System.currentTimeMillis()
+                stub.canDumpStream(Empty.getDefaultInstance()).collect { packet ->
+                    val receivedAt = java.time.Instant.now().toString()
+                    state.markCanPacket(receivedAt)
+                    val vehicleFrame = decoder.decode(packet.canFrame.toByteArray())?.let {
+                        if (it.id !in CAN_ID_SET) return@let false
+                        val isVehicleFrame = state.markCanFrame(it.id, it.rawId, receivedAt)
+                        apply(it, receivedAt)
+                        isVehicleFrame
+                    } ?: false
+                    if (vehicleFrame) count++
+                    val now = System.currentTimeMillis()
+                    if (now - second >= 1000) {
+                        state.framesPerSecond = count
+                        count = 0
+                        second = now
+                    }
+                }
+            } catch (_: Exception) {
+                state.markDisconnected()
+                delay(2000)
+            } finally {
+                state.markDisconnected()
+                channel?.shutdownNow()
+                channel = null
+            }
+        }
+    }
+
+    private fun apply(frame: DecodedFrame, receivedAt: String) {
+        state.lastFrame = "0x${frame.id.toString(16)}"
+        val s = frame.signals
+        state.recordSocFrame(frame.id, s)
+        when (frame.id) {
+            850 -> {
+                val displaySoc = s["Display_SoC"]
+                state.setBatteryPercent(displaySoc, "Display_SoC", 4)
+                displaySoc?.takeIf { it in 0.0..100.0 }?.let {
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                        .putFloat(KEY_DISPLAY_SOC, it.toFloat())
+                        .apply()
+                }
+                (s["SOH_Disp"] ?: s["Pack_SoH"])?.let { state.batteryHealthPercent = it }
+            }
+            288 -> {
+                s["Overall_Battery_Current"]?.let { state.batteryCurrent = it }
+                updateChargeMeasurements()
+            }
+            336 -> {
+                percent(s["Pack_SoH"])?.let { state.batteryHealthPercent = it }
+                s["Delta_Voltage_00"]?.let { state.cellVoltageDeltaReportedMv = it * 1000 }
+            }
+            320 -> {
+                s["Battery_Current_00"]?.let { state.batteryCurrent = it }
+                updateChargeMeasurements()
+            }
+            787 -> {
+                s["Vehicle_speed_in_kmph"]?.let { state.speedKmh = it }
+                (s["Motor_Temprature"] ?: s["Motor_Temperature"])?.let {
+                    state.motorTemperatureC = it
+                }
+                (s["MCU_Temperatute"] ?: s["MCU_Temperature"])?.let {
+                    state.controllerTemperatureC = it
+                }
+            }
+            547 -> {
+                (s["Motor_Current"] ?: s["MCU_DC_Current"])?.let { state.motorCurrent = it }
+            }
+            347 -> {
+                s["Rear_Brake_Press"]?.let { state.frontBrakePressed = it == 1.0 }
+                s["Front_Brake_Press"]?.let { state.rearBrakePressed = it == 1.0 }
+            }
+            275 -> {
+                state.vehicleState = when ((s["Vehicle_Discharge_Mode"] ?: 0.0).toInt()) {
+                    0 -> "Parked"
+                    2 -> "Normal"
+                    3 -> "Sport"
+                    4 -> "Custom"
+                    5, 10, 13 -> "Reverse"
+                    6 -> "Eco"
+                    7 -> "Hyper"
+                    else -> "Unknown"
+                }
+            }
+            850 + 1 -> {
+                (s["Vehicle_Range"] ?: s["Vehicle_Range_Normal"])?.let { state.rangeKm = it }
+                s["Side_Stand_Status"]?.let { state.sideStandUp = it == 0.0 }
+            }
+            0x144 -> {
+                val lockState = s["Vehicle_state_BCM_ULock"]
+                if (lockState != null) state.updateLockState(
+                    when (lockState) {
+                        1.0 -> false
+                        3.0 -> true
+                        else -> state.locked
+                    }
+                )
+            }
+            0x180 -> {
+                state.chargingRatePercent = s["Charging_Rate"]?.takeIf { it > 0 }
+                if (state.chargerPluggedIn == null) {
+                    state.charging = (state.chargingRatePercent ?: 0.0) > 0
+                }
+                updateChargeMeasurements()
+            }
+            400 -> {
+                s["Time_to_chargeFC_100"]?.let { state.chargeTimeTo80SlowMin = it }
+                s["Time_to_Full_chargeSC_00"]?.let { state.chargeTimeToFullSlowMin = it }
+            }
+            352 -> {
+                s["Effective_Battery_Temperature_00"]?.let { state.packTemperatureC = it }
+                s["Battery_Temperature_Min_00"]?.let { state.packTemperatureMinC = it }
+                s["Battery_Temperature_Max_00"]?.let { state.packTemperatureMaxC = it }
+            }
+            420 -> {
+                listOfNotNull(
+                    s["BMS00_Pack_Temperature_01"], s["BMS00_Pack_Temperature_02"],
+                    s["BMS00_Pack_Temperature_03"], s["BMS00_Pack_Temperature_04"]
+                ).minOrNull()?.let { state.packTemperatureMinC = it }
+                listOfNotNull(
+                    s["BMS00_Pack_Temperature_01"], s["BMS00_Pack_Temperature_02"],
+                    s["BMS00_Pack_Temperature_03"], s["BMS00_Pack_Temperature_04"]
+                ).maxOrNull()?.let { state.packTemperatureMaxC = it }
+            }
+            423 -> {
+                s["BMS00_Battery_Temperature_Display"]?.let { state.packTemperatureC = it }
+                listOfNotNull(
+                    s["BMS00_Pack_Temperature_05"], s["BMS00_Pack_Temperature_06"]
+                ).minOrNull()?.let { state.packTemperatureMinC = it }
+                listOfNotNull(
+                    s["BMS00_Pack_Temperature_05"], s["BMS00_Pack_Temperature_06"]
+                ).maxOrNull()?.let { state.packTemperatureMaxC = it }
+            }
+            424 -> {
+                s["BMS00_Battery_Pack_Voltage_Measured"]?.let { state.packVoltage = it }
+                listOfNotNull(
+                    s["BMS00_PDU_Temperature_01"], s["BMS00_PDU_Temperature_02"]
+                ).maxOrNull()?.let { state.pduTemperatureC = it }
+                s["BMS00_Cell_Balancing_Temperature"]?.let { state.balancingTemperatureC = it }
+                updateChargeMeasurements()
+            }
+            368 -> {
+                if (!state.hasCompleteCellVoltages()) {
+                    val min = s["BMS0_Cell_Min_Voltage"]
+                    val max = s["BMS0_Cell_Max_Voltage"]
+                    if (min != null && max != null && min > 0 && max > 0) {
+                        state.cellVoltageMinV = min
+                        state.cellVoltageMaxV = max
+                        state.cellVoltageDeltaV = max - min
+                        state.cellVoltageDeltaMv = (max - min) * 1000
+                    }
+                }
+            }
+            531 -> {
+                // Advertised charger limits, not measured output.
+            }
+            1289 -> {
+                val outputCurrent = s["DC_output_current"]
+                val outputVoltage = s["Output_voltage"]
+                if (outputCurrent != null && outputVoltage != null &&
+                    outputCurrent > 0 && outputVoltage > 0
+                ) {
+                    state.chargingCurrentA = outputCurrent
+                    state.chargingVoltageV = outputVoltage
+                    state.chargingPowerW = outputCurrent * outputVoltage
+                }
+            }
+            1581 -> {
+                s["Charger_Plugged_In"]?.let { pluggedIn ->
+                    state.chargerPluggedIn = pluggedIn > 0
+                    updateChargeMeasurements()
+                }
+            }
+            0x356 -> s["Odometer_Value_in_mtrs"]?.let {
+                state.odometerKm = it / 1000.0
+            }
+            323 -> s["Odometer"]?.let {
+                state.odometerKm = it
+            }
+            1780 -> {
+                s["Vehicle_Range_Limp"]?.let { state.rangeEcoKm = it }
+                s["Vehicle_Range_Normal"]?.let { state.rangeKm = it }
+                s["Vehicle_Range_Sport"]?.let { state.rangeSportKm = it }
+            }
+        }
+        if (frame.id in setOf(421, 422, 425, 426)) {
+            state.updateCellVoltages(s)
+        }
+        state.updatedAt = receivedAt
+        // Publish one immutable view for the companion sampler. Cheap in-memory
+        // copy; all queue I/O happens on the sampler's own coroutine.
+        snapshots.captureFrom(state)
+    }
+
+    private fun updateChargeMeasurements() {
+        val amps = state.batteryCurrent ?: return
+        val chargingAmps = maxOf(0.0, amps)
+        state.charging = amps > 0
+        state.chargingCurrentA = chargingAmps
+        val volts = state.packVoltage
+        if (volts != null && amps > 0) {
+            state.chargingVoltageV = volts
+            state.chargingPowerW = chargingAmps * volts
+        } else if (amps <= 0) {
+            state.chargingPowerW = 0.0
+        }
+    }
+
+    private fun percent(value: Double?): Double? = value?.let {
+        when {
+            it in 0.0..1.0 -> it * 100
+            it in 0.0..100.0 -> it
+            it <= 10000.0 -> it / 100
+            else -> null
+        }
+    }
+
+    private fun positive(value: Double?): Double? = value?.let { kotlin.math.abs(it) }
+
+    override fun onDestroy() {
+        synchronized(companionLock) { companionShutdown = true }
+        stopCompanionJobs()
+        nsd?.stop()
+        api?.stop()
+        channel?.shutdownNow()
+        scope.cancel()
+        if (current === this) current = null
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    companion object {
+        /** Explicit action: restart the companion child jobs, never the service. */
+        const val ACTION_RESTART_COMPANION = "com.olaha.service.action.RESTART_COMPANION"
+
+        private const val TAG = "OlaTelemetry"
+        private const val CHANNEL = "ola_telemetry"
+        private const val NOTIFICATION_ID = 8765
+
+        /**
+         * The live service, used by [MainActivity] to read status without
+         * binding. Always null when the service is not running.
+         */
+        @Volatile private var current: TelemetryService? = null
+
+        fun currentCompanionStatus(): CompanionSampler.Status? = current?.companionStatus()
+
+        fun currentQueueStatus(): QueueStatus? = current?.companionQueueStatus()
+
+        fun currentSyncStatus(): SyncStatus? = current?.companionSyncStatus()
+        private const val PREFS = "ola_telemetry"
+        private const val KEY = "api_key"
+        private const val KEY_DISPLAY_SOC = "display_soc_percent"
+        private const val PAIRING_KEY = "pairing_code"
+        private const val PAIRING_USED = "pairing_used"
+        private val CAN_IDS = listOf(
+            850, 851, 323, 787, 0x11C, 0x120, 0x140, 0x150, 0x15B, 0x160,
+            0x170, 0x180, 0x190, 0x1A4, 0x1A5, 0x1A6, 0x1A7, 0x1A8, 0x1A9,
+            0x1AA, 0x1B0, 0x1B1, 0x144, 0x356, 0x6F4, 0x113, 0x313, 0x223,
+            0x224, 0x217, 0x218, 0x219, 0x122, 0x210, 0x213, 0x333, 0x334,
+            0x410, 0x411, 0x430, 0x431, 0x508, 0x66E, 0x670, 0x6DA, 531,
+            1289, 1581, 421, 422, 425, 426, 420, 423, 424, 368, 400, 547,
+            275, 288, 336, 320, 284, 854, 1780
+        )
+        private val CAN_ID_SET = CAN_IDS.toSet()
+
+        fun apiKey(context: Context): String {
+            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            return prefs.getString(KEY, null) ?: java.util.UUID.randomUUID().toString().also {
+                prefs.edit().putString(KEY, it).apply()
+            }
+        }
+
+        fun pairingCode(context: Context): String {
+            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            return prefs.getString(PAIRING_KEY, null) ?: (100000..999999).random().toString().also {
+                prefs.edit().putString(PAIRING_KEY, it).apply()
+            }
+        }
+    }
+}
