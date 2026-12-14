@@ -39,7 +39,6 @@ class MainActivity : Activity() {
     private lateinit var companionConfig: CompanionConfig
 
     private lateinit var statusText: TextView
-    private lateinit var phoneIdValue: TextView
     private lateinit var applyResult: TextView
 
     private lateinit var samplerEnabledCheck: CheckBox
@@ -58,6 +57,7 @@ class MainActivity : Activity() {
     private lateinit var relayPortInput: EditText
     private lateinit var relayPortError: TextView
     private lateinit var relayTlsCheck: CheckBox
+    private lateinit var phoneIdInput: EditText
     private lateinit var phoneIdError: TextView
     private lateinit var syncWarning: TextView
     private lateinit var deleteUnverifiedCheck: CheckBox
@@ -270,21 +270,13 @@ class MainActivity : Activity() {
             InputType.TYPE_CLASS_NUMBER
         ).let { relayPortInput = it.first; relayPortError = it.second }
         relayTlsCheck = addCheck(group, "Use TLS for the relay connection", companionConfig.relayTls)
-
-        group.addView(TextView(this).apply {
-            text = "Phone ID (read-only)"
-            textSize = 13f
-            setPadding(0, 12, 0, 4)
-        })
-        phoneIdValue = TextView(this).apply {
-            text = companionConfig.phoneIdHex.ifBlank { "not provisioned" }
-            textSize = 14f
-            typeface = Typeface.MONOSPACE
-            setTextIsSelectable(true)
-        }
-        group.addView(phoneIdValue)
-        phoneIdError = addErrorView(group)
-        group.addView(bodyText("Provisioned by the companion/relay setup; not editable on the scooter."))
+        addInput(
+            group,
+            "Phone ID (32 hex characters, 16 bytes)",
+            companionConfig.phoneIdHex,
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        ).let { phoneIdInput = it.first; phoneIdError = it.second }
+        group.addView(bodyText("Enter the phone ID shown in S1Scope Mobile -> Relay settings"))
 
         deleteUnverifiedCheck = addCheck(
             group,
@@ -336,7 +328,8 @@ class MainActivity : Activity() {
         }
         CompanionConfigStore(this).save(config)
         companionConfig = config
-        phoneIdValue.text = config.phoneIdHex.ifBlank { "not provisioned" }
+        // Show the normalized value that was actually persisted.
+        phoneIdInput.setText(config.phoneIdHex)
         // Restarts only the companion child jobs; HA telemetry keeps running.
         startService(
             Intent(this, TelemetryService::class.java)
@@ -358,7 +351,7 @@ class MainActivity : Activity() {
         relayHost = relayHostInput.text.toString(),
         relayPort = relayPortInput.text.toString(),
         relayTls = relayTlsCheck.isChecked,
-        phoneIdHex = companionConfig.phoneIdHex,
+        phoneIdHex = phoneIdInput.text.toString(),
         syncDeleteOnUnverifiedAck = deleteUnverifiedCheck.isChecked
     )
 

@@ -2,7 +2,6 @@ package com.olaha.service.companion
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -144,22 +143,59 @@ class CompanionSettingsValidatorTest {
     }
 
     @Test
-    fun phoneIdProblemsAreWarningsNotErrors() {
-        val malformed = CompanionSettingsValidator.validate(
+    fun phoneIdAcceptsGroupedHexAndNormalizes() {
+        val grouped = "FFEE DDCC:BBAA-9988 7766:5544-3322 1100"
+        val result = CompanionSettingsValidator.validate(
+            validDraft().copy(phoneIdHex = grouped)
+        )
+        assertTrue(result.errors.toString(), result.isValid)
+        assertEquals("ffeeddccbbaa99887766554433221100", result.config!!.phoneIdHex)
+    }
+
+    @Test
+    fun phoneIdRejectsWrongLength() {
+        assertError(
+            CompanionSettingsField.PHONE_ID,
+            validDraft().copy(phoneIdHex = "ffeeddccbbaa998877665544332211")
+        )
+        assertError(
+            CompanionSettingsField.PHONE_ID,
+            validDraft().copy(phoneIdHex = "ffeeddccbbaa9988776655443322110011")
+        )
+    }
+
+    @Test
+    fun phoneIdRejectsNonHexCharacters() {
+        assertError(
+            CompanionSettingsField.PHONE_ID,
+            validDraft().copy(phoneIdHex = "ggggddccbbaa99887766554433221100")
+        )
+        assertError(
+            CompanionSettingsField.PHONE_ID,
             validDraft().copy(phoneIdHex = "not-hex")
         )
-        assertTrue(malformed.isValid)
-        assertNotNull(malformed.config)
-        assertTrue(malformed.warnings.containsKey(CompanionSettingsField.PHONE_ID))
+    }
 
-        val missing = CompanionSettingsValidator.validate(validDraft().copy(phoneIdHex = ""))
-        assertTrue(missing.isValid)
-        assertTrue(missing.warnings.containsKey(CompanionSettingsField.PHONE_ID))
+    @Test
+    fun phoneIdIsRequiredWhenSyncIsEnabled() {
+        assertError(
+            CompanionSettingsField.PHONE_ID,
+            validDraft().copy(phoneIdHex = "")
+        )
+        assertError(
+            CompanionSettingsField.PHONE_ID,
+            validDraft().copy(phoneIdHex = "   ")
+        )
+    }
 
-        val missingSyncOff = CompanionSettingsValidator.validate(
+    @Test
+    fun blankPhoneIdIsAllowedWhenSyncIsDisabled() {
+        val result = CompanionSettingsValidator.validate(
             validDraft().copy(syncEnabled = false, phoneIdHex = "")
         )
-        assertFalse(missingSyncOff.warnings.containsKey(CompanionSettingsField.PHONE_ID))
+        assertTrue(result.errors.toString(), result.isValid)
+        assertEquals("", result.config!!.phoneIdHex)
+        assertFalse(result.warnings.containsKey(CompanionSettingsField.PHONE_ID))
     }
 
     @Test

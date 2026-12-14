@@ -3,8 +3,8 @@ package com.olaha.service.companion
 /**
  * Raw text values from the companion settings form, before validation.
  *
- * The phone id is deliberately carried as-is: it is provisioned elsewhere and
- * only ever displayed read-only on the device.
+ * The phone id is entered by the user as 32 hex characters, optionally grouped
+ * with spaces, colons or dashes; [CompanionSettingsValidator] normalizes it.
  */
 data class CompanionSettingsDraft(
     val samplerEnabled: Boolean = false,
@@ -132,16 +132,20 @@ object CompanionSettingsValidator {
                     "Relay port is required when sync is enabled."
         }
 
-        // The phone id is read-only on the device, so a bad value is surfaced as
-        // a warning: it must never block editing the fields that are editable.
-        val phoneId = draft.phoneIdHex.trim().lowercase()
+        // The phone id is editable, so a bad value blocks saving instead of
+        // being saved silently. Sync must never be enabled without a usable
+        // recipient id. A blank id is fine while sync is off.
+        val phoneId = normalizePhoneId(draft.phoneIdHex)
         when {
-            phoneId.isNotEmpty() && !PHONE_ID_PATTERN.matches(phoneId) ->
-                warnings[CompanionSettingsField.PHONE_ID] =
-                    "Phone ID must be 32 hex characters (16 bytes); sync will not start."
             phoneId.isEmpty() && draft.syncEnabled ->
-                warnings[CompanionSettingsField.PHONE_ID] =
-                    "Phone ID is not provisioned; sync will not start."
+                errors[CompanionSettingsField.PHONE_ID] =
+                    "Phone ID is required when sync is enabled."
+            phoneId.isNotEmpty() && phoneId.length != CompanionConfig.PHONE_ID_HEX_LENGTH ->
+                errors[CompanionSettingsField.PHONE_ID] =
+                    "Phone ID must be exactly 32 hex characters (16 bytes)."
+            phoneId.isNotEmpty() && !PHONE_ID_PATTERN.matches(phoneId) ->
+                errors[CompanionSettingsField.PHONE_ID] =
+                    "Phone ID may only contain hex digits 0-9 and a-f."
         }
 
         if (draft.syncEnabled && !draft.samplerEnabled) {
@@ -170,6 +174,15 @@ object CompanionSettingsValidator {
 
         return CompanionSettingsValidation(errors, warnings, config)
     }
+
+    /**
+     * Accepts the phone id as shown by S1Scope Mobile, which may group the hex
+     * digits with spaces, colons or dashes, and normalizes it to lowercase hex.
+     */
+    private fun normalizePhoneId(raw: String): String =
+        raw.replace(PHONE_ID_SEPARATORS, "").lowercase()
+
+    private val PHONE_ID_SEPARATORS = Regex("[\\s:-]")
 
     private const val BYTES_PER_MB = 1024.0 * 1024.0
     private const val BYTES_PER_MB_LONG = 1024L * 1024L

@@ -1,5 +1,7 @@
 # s1scope-node
 
+[![CI](https://github.com/madebymaybe/s1scope-node/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/madebymaybe/s1scope-node/actions/workflows/ci.yml)
+
 The Android head-unit service for the Ola S1. It runs on the scooter's Android
 unit, talks to the local `wifican` service, decodes the community CAN database,
 and exposes a read-only telemetry API on port `8765`. It also samples telemetry
@@ -43,7 +45,40 @@ s1scope-protocol/
 
 ```bash
 ./gradlew :app:assembleDebug          # gradlew.bat :app:assembleDebug on Windows
+./gradlew :app:testDebugUnitTest      # gradlew.bat :app:testDebugUnitTest on Windows
 ```
+
+### CI
+
+The GitHub Actions workflow
+([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs on pushes to
+`main` and on pull requests with JDK 25 (Temurin), the Android SDK (platform 37)
+and Gradle caching. It executes `:app:assembleDebug :app:testDebugUnitTest`.
+
+Because the protocol is a composite build from a private repository, the
+workflow checks `s1scope-protocol` out next to this repository and needs a
+repository secret named **`S1SCOPE_PROTOCOL_TOKEN`**: a repo-scoped personal
+access token with read access to `madebymaybe/s1scope-protocol`. Without it the
+job stops with an explicit "missing token" error instead of failing inside
+Gradle. GitHub Actions cannot be run locally; use the Gradle commands above.
+
+## Companion pipeline settings
+
+The activity also shows a **Companion pipeline settings** section, separate from
+the Home Assistant pairing state (changing it never touches the HA API key):
+
+- **Sampler** - enable/disable, sample interval (ms), full refresh every N
+  samples, queue cap (MB), fsync on append (durable but slower), and whether old
+  records may be evicted when the queue is full.
+- **Relay sync** - enable/disable, relay host and port, TLS, and the 16-byte
+  phone ID (32 hex characters) shown under *S1Scope Mobile -> Relay settings*.
+- **Live status** - sampler, queue and sync status, refreshed every second.
+- A dev-only DANGEROUS option can delete queue records on an unverified relay
+  ack. It is off by default; enabling it violates the relay trust model
+  (ADR-0004).
+
+Saving restarts only the companion child jobs; the Home Assistant telemetry
+service keeps running.
 
 ## Install and start
 
