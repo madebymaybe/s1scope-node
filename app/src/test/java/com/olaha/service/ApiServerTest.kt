@@ -14,9 +14,12 @@ import java.io.InputStream
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Exercises ApiServer over a real loopback socket so the HTTP parsing,
@@ -25,7 +28,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class ApiServerTest {
     private var server: ApiServer? = null
     private var port: Int = 0
-    private val pairingUsed = AtomicBoolean(false)
+    private val pairingCode = AtomicReference(PAIRING_CODE)
 
     @Before
     fun setUp() {
@@ -281,6 +284,74 @@ class ApiServerTest {
         assertEquals("429 Too Many Requests", pair(PAIRING_CODE).status)
     }
 
+    @Test
+    fun pairingReturns500WhenRotationCannotBePersisted() {
+        startServer(consumePairingCode = { false })
+
+        val response = pair(PAIRING_CODE)
+
+        assertEquals("500 Internal Server Error", response.status)
+        assertFalse("500 body leaked the API key", response.body.contains(API_KEY))
+        // The old code was not rotated, so a retry reaches the same failure.
+        assertEquals("500 Internal Server Error", pair(PAIRING_CODE).status)
+    }
+
+    @Test
+    fun oldCodeIsRejectedAfterPairingWithRealManager() {
+        val store = FakePairingCodeStore()
+        val codes = listOf("111111", "222222", "333333").iterator()
+        val manager = PairingCodeManager(store) { codes.next() }
+        startServer(
+            pairingCodeSource = { manager.currentCode() ?: "" },
+            consumePairingCode = { manager.consume() != null }
+        )
+
+        val first = manager.currentCode()!!
+        assertEquals("200 OK", pair(first).status)
+
+        val rotated = manager.currentCode()!!
+        assertNotEquals(first, rotated)
+        assertEquals("401 Unauthorized", pair(first).status)
+        assertEquals("200 OK", pair(rotated).status)
+        assertEquals("401 Unauthorized", pair(rotated).status)
+    }
+
+    @Test
+    fun concurrentCorrectCodePairsExactlyOnce() {
+        val store = FakePairingCodeStore()
+        val counter = AtomicInteger(200000)
+        val manager = PairingCodeManager(store) { counter.incrementAndGet().toString() }
+        startServer(
+            pairingCodeSource = { manager.currentCode() ?: "" },
+            consumePairingCode = { manager.consume() != null }
+        )
+        val code = manager.currentCode()!!
+        val start = CountDownLatch(1)
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            val futures = (1..2).map {
+                pool.submit(Callable {
+                    start.await()
+                    pair(code).status
+                })
+            }
+            start.countDown()
+            val statuses = futures.map { it.get(10, TimeUnit.SECONDS) }
+            assertEquals(
+                "exactly one request may pair: $statuses",
+                1,
+                statuses.count { it == "200 OK" }
+            )
+            assertEquals(
+                "the loser must be rejected: $statuses",
+                1,
+                statuses.count { it == "401 Unauthorized" }
+            )
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
     // --- timeouts, resilience and concurrency -----------------------------
 
     @Test
@@ -350,19 +421,23 @@ class ApiServerTest {
     private fun startServer(
         readTimeoutMs: Int = 5_000,
         requestDeadlineNanos: Long = 10_000_000_000L,
-        onReady: () -> Unit = {}
+        onReady: () -> Unit = {},
+        pairingCodeSource: () -> String = { pairingCode.get() },
+        consumePairingCode: () -> Boolean = {
+            pairingCode.set(ROTATED_PAIRING_CODE)
+            true
+        }
     ) {
         server?.stop()
         server = null
-        pairingUsed.set(false)
+        pairingCode.set(PAIRING_CODE)
         port = ServerSocket(0).use { it.localPort }
         val ready = CountDownLatch(1)
         val started = ApiServer(
             state = StateStore(),
             apiKey = API_KEY,
-            pairingCode = PAIRING_CODE,
-            pairingAlreadyUsed = { pairingUsed.get() },
-            markPairingUsed = { pairingUsed.set(true) },
+            pairingCode = pairingCodeSource,
+            consumePairingCode = consumePairingCode,
             onReady = {
                 ready.countDown()
                 onReady()
@@ -477,5 +552,6 @@ class ApiServerTest {
     companion object {
         private const val API_KEY = "test-api-key"
         private const val PAIRING_CODE = "123456"
+        private const val ROTATED_PAIRING_CODE = "654321"
     }
 }

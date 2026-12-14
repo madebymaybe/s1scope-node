@@ -47,7 +47,7 @@ class TelemetryService : Service() {
     private var api: ApiServer? = null
     private var nsd: NsdAdvertiser? = null
     private var channel: ManagedChannel? = null
-    private var pairingUsed = false
+    private lateinit var pairingCodes: PairingCodeManager
     private val companionLock = Any()
     /** Serializes companion start/restart so two restart requests cannot interleave. */
     private val companionRestartMutex = Mutex()
@@ -67,19 +67,22 @@ class TelemetryService : Service() {
                 ?.getFloat(KEY_DISPLAY_SOC, Float.NaN)
                 ?.toDouble()
         )
-        pairingUsed = getSharedPreferences(PREFS, MODE_PRIVATE)
-            .getBoolean(PAIRING_USED, false)
+        pairingCodes = pairingCodeManager(this)
+        if (pairingCodes.currentCode() == null) {
+            Log.e(TAG, "pairing code unavailable: pairing state could not be persisted")
+        }
         createChannel()
         startForeground(NOTIFICATION_ID, notification())
         api = ApiServer(
             state = state,
             apiKey = apiKey(this),
-            pairingCode = pairingCode(this),
-            pairingAlreadyUsed = { pairingUsed },
-            markPairingUsed = {
-                pairingUsed = true
-                getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                    .putBoolean(PAIRING_USED, true).apply()
+            // An empty code never matches, so pairing stays closed while the
+            // pairing state cannot be persisted.
+            pairingCode = { pairingCodes.currentCode() ?: "" },
+            consumePairingCode = {
+                val rotated = pairingCodes.consume()
+                if (rotated != null) Log.i(TAG, "pairing succeeded; pairing code rotated")
+                rotated != null
             },
             onReady = { nsd = NsdAdvertiser(this).also { it.start() } },
         ).also { it.start() }
@@ -516,6 +519,10 @@ class TelemetryService : Service() {
          */
         @Volatile private var current: TelemetryService? = null
 
+        /** One manager per process so the service and activity share its lock. */
+        @Volatile private var sharedPairingCodes: PairingCodeManager? = null
+        private val pairingCodesLock = Any()
+
         fun currentCompanionStatus(): CompanionSampler.Status? = current?.companionStatus()
 
         fun currentQueueStatus(): QueueStatus? = current?.companionQueueStatus()
@@ -524,8 +531,6 @@ class TelemetryService : Service() {
         private const val PREFS = "ola_telemetry"
         private const val KEY = "api_key"
         private const val KEY_DISPLAY_SOC = "display_soc_percent"
-        private const val PAIRING_KEY = "pairing_code"
-        private const val PAIRING_USED = "pairing_used"
         private val CAN_IDS = listOf(
             850, 851, 323, 787, 0x11C, 0x120, 0x140, 0x150, 0x15B, 0x160,
             0x170, 0x180, 0x190, 0x1A4, 0x1A5, 0x1A6, 0x1A7, 0x1A8, 0x1A9,
@@ -544,11 +549,14 @@ class TelemetryService : Service() {
             }
         }
 
-        fun pairingCode(context: Context): String {
-            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            return prefs.getString(PAIRING_KEY, null) ?: (100000..999999).random().toString().also {
-                prefs.edit().putString(PAIRING_KEY, it).apply()
+        fun pairingCodeManager(context: Context): PairingCodeManager =
+            sharedPairingCodes ?: synchronized(pairingCodesLock) {
+                sharedPairingCodes ?: PairingCodeManager(
+                    SharedPreferencesPairingCodeStore(
+                        context.applicationContext
+                            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    )
+                ).also { sharedPairingCodes = it }
             }
-        }
     }
 }

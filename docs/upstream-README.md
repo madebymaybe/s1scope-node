@@ -36,8 +36,10 @@ one-time pairing code. It does not contain the permanent API key. A normal
 phone-camera scan does not automatically launch Home Assistant; use mDNS
 discovery in Home Assistant and enter the displayed code.
 
-The pairing code is single-use and its used-state is persisted. Clear the app
-data only if you intentionally need to pair a new Home Assistant instance.
+The pairing code is single-use: a successful pairing immediately rotates it to
+a fresh random code (shown in the activity and encoded in the QR payload). You
+do not need to clear app data to pair another Home Assistant instance - just use
+the code currently on screen.
 
 This version is deliberately read-only. It does not use ADB, root, arbitrary
 shell commands, CAN writes, or vehicle controls.

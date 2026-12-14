@@ -38,9 +38,14 @@ import org.json.JSONObject
 class ApiServer(
     private val state: StateStore,
     private val apiKey: String,
-    private val pairingCode: String,
-    private val pairingAlreadyUsed: () -> Boolean,
-    private val markPairingUsed: () -> Unit,
+    /** Live pairing code: consumed codes are rotated without a restart. */
+    private val pairingCode: () -> String,
+    /**
+     * Invalidates the code that just matched and persists its replacement.
+     *
+     * @return true only when the replacement is durably persisted.
+     */
+    private val consumePairingCode: () -> Boolean,
     private val onReady: () -> Unit,
     private val port: Int = 8765,
     private val readTimeoutMs: Int = READ_TIMEOUT_MS,
@@ -247,25 +252,53 @@ class ApiServer(
                             val supplied = runCatching {
                                 JSONObject(body).optString("code")
                             }.getOrNull()
-                            val codeMatches = constantTimeEquals(supplied, pairingCode)
                             val result = synchronized(pairingLock) {
+                                // Re-read inside the lock: a concurrent request
+                                // may have just consumed (rotated) the code, and
+                                // the old value must not pair again.
+                                val currentCode = pairingCode()
+                                val codeMatches = currentCode.isNotEmpty() &&
+                                    constantTimeEquals(supplied, currentCode)
                                 val now = System.currentTimeMillis()
                                 when {
                                     now < pairingBlockedUntil ->
                                         "429 Too Many Requests" to
                                             """{"detail":"pairing temporarily blocked"}"""
-                                    !pairingAlreadyUsed() && codeMatches -> {
-                                        failedPairAttempts = 0
-                                        markPairingUsed()
-                                        "200 OK" to JSONObject()
-                                            .put("api_key", apiKey)
-                                            .toString()
+                                    codeMatches -> {
+                                        if (consumePairingCode()) {
+                                            failedPairAttempts = 0
+                                            Log.i(TAG, "pairing succeeded; pairing code consumed")
+                                            "200 OK" to JSONObject()
+                                                .put("api_key", apiKey)
+                                                .toString()
+                                        } else {
+                                            // Never hand out the API key when the old
+                                            // code may still be the persisted one.
+                                            Log.e(
+                                                TAG,
+                                                "pairing code rotation could not be persisted; " +
+                                                    "refusing to hand out the API key"
+                                            )
+                                            "500 Internal Server Error" to
+                                                """{"detail":"pairing state could not be persisted"}"""
+                                        }
                                     }
                                     else -> {
                                         failedPairAttempts++
                                         if (failedPairAttempts >= 5) {
                                             failedPairAttempts = 0
-                                            pairingBlockedUntil = now + 60_000
+                                            pairingBlockedUntil = now + PAIRING_LOCKOUT_MS
+                                            Log.w(
+                                                TAG,
+                                                "pairing locked out for ${PAIRING_LOCKOUT_MS / 1000} s " +
+                                                    "after repeated failures"
+                                            )
+                                        } else {
+                                            Log.w(
+                                                TAG,
+                                                "pairing failed: invalid pairing code " +
+                                                    "(attempt $failedPairAttempts)"
+                                            )
                                         }
                                         "401 Unauthorized" to
                                             """{"detail":"invalid pairing code"}"""
@@ -523,6 +556,7 @@ class ApiServer(
         private const val READ_TIMEOUT_MS = 5_000
         private const val REQUEST_DEADLINE_NANOS = 10_000_000_000L
         private const val ACCEPT_ERROR_BACKOFF_MS = 250L
+        private const val PAIRING_LOCKOUT_MS = 60_000L
         private const val DRAIN_TIMEOUT_MS = 250
         private const val MAX_DRAIN_BYTES = 64 * 1024
         private const val MAX_REQUEST_LINE_BYTES = 8 * 1024

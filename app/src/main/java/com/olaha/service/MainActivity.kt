@@ -41,6 +41,13 @@ class MainActivity : Activity() {
     private lateinit var statusText: TextView
     private lateinit var applyResult: TextView
 
+    private lateinit var pairingText: TextView
+    private lateinit var pairingQr: ImageView
+    private var pairingTextColor: Int = 0
+    private var pairingQrSize: Int = 0
+    private var pairingQrPayload: String? = null
+    private var pairingHost: String? = null
+
     private lateinit var samplerEnabledCheck: CheckBox
     private lateinit var sampleIntervalInput: EditText
     private lateinit var sampleIntervalError: TextView
@@ -65,6 +72,7 @@ class MainActivity : Activity() {
     private val statusTick = object : Runnable {
         override fun run() {
             refreshCompanionStatus()
+            refreshPairing()
             statusHandler.postDelayed(this, STATUS_REFRESH_MS)
         }
     }
@@ -88,6 +96,9 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         companionConfig = CompanionConfigStore(this).load()
+        // Re-resolve the LAN address when returning to the screen.
+        pairingHost = null
+        refreshPairing()
         refreshCompanionStatus()
         statusHandler.postDelayed(statusTick, STATUS_REFRESH_MS)
     }
@@ -97,53 +108,31 @@ class MainActivity : Activity() {
         super.onPause()
     }
 
-    // --- Home Assistant pairing (unchanged) ------------------------------
+    // --- Home Assistant pairing -----------------------------------------
 
     private fun pairingSection(): View {
-        val pairingCode = TelemetryService.pairingCode(this)
-        val host = localIpv4Address()
-        val apiKey = TelemetryService.apiKey(this)
         val qrSize = (720 * 0.35).roundToInt()
+        pairingQrSize = qrSize
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val qrPayload = if (host.isBlank()) {
-            "ola-scooter://pair?v=1&port=8765&code=$pairingCode"
-        } else {
-            "ola-scooter://pair?v=1&host=$host&port=8765&code=$pairingCode"
-        }
-        layout.addView(TextView(this).apply {
-            text = buildString {
-                appendLine("OlaHA Telemetry Service")
-                appendLine("Version ${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})")
-                appendLine()
-                appendLine("Service status: running")
-                appendLine("API host: ${host.ifBlank { "discover via mDNS" }}")
-                appendLine("API port: 8765")
-                appendLine()
-                appendLine("Home Assistant pairing code:")
-                appendLine(pairingCode)
-                appendLine()
-                appendLine("Open Home Assistant and add OlaHA Telemetry Service.")
-                appendLine("Use mDNS discovery, then enter this code.")
-                appendLine()
-                appendLine("API key fallback:")
-                append(apiKey)
-            }
+        pairingText = TextView(this).apply {
             textSize = 14f
             setTextIsSelectable(true)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        })
+        }
+        pairingTextColor = pairingText.currentTextColor
+        layout.addView(pairingText)
         layout.addView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(qrSize, LinearLayout.LayoutParams.WRAP_CONTENT)
-            addView(ImageView(this@MainActivity).apply {
-                setImageBitmap(qrBitmap(qrPayload, qrSize))
+            pairingQr = ImageView(this@MainActivity).apply {
                 contentDescription = "Home Assistant pairing QR code"
                 layoutParams = LinearLayout.LayoutParams(qrSize, qrSize)
-            })
+            }
+            addView(pairingQr)
             addView(TextView(this@MainActivity).apply {
                 text = "Scan for pairing"
                 textSize = 11f
@@ -151,7 +140,62 @@ class MainActivity : Activity() {
                 setPadding(0, 8, 0, 0)
             })
         })
+        refreshPairing()
         return layout
+    }
+
+    /**
+     * Re-reads the pairing code. Called on the status tick so a code consumed
+     * by Home Assistant is replaced on screen as soon as the service rotates
+     * it. The QR bitmap is only rebuilt when its payload actually changes.
+     */
+    private fun refreshPairing() {
+        if (!::pairingText.isInitialized || !::pairingQr.isInitialized) return
+        val manager = TelemetryService.pairingCodeManager(this)
+        val pairingCode = manager.currentCode()
+        val host = pairingHost ?: localIpv4Address().also { pairingHost = it }
+        val apiKey = TelemetryService.apiKey(this)
+        if (pairingCode == null) {
+            pairingText.setTextColor(ERROR_COLOR)
+            pairingText.text = buildString {
+                appendLine("OlaHA Telemetry Service")
+                appendLine("Version ${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})")
+                appendLine()
+                appendLine("PAIRING UNAVAILABLE: the pairing state could not be persisted.")
+                appendLine("Check the head unit's storage and restart the telemetry service.")
+                appendLine()
+                appendLine("API key fallback:")
+                append(apiKey)
+            }
+            return
+        }
+        pairingText.setTextColor(pairingTextColor)
+        pairingText.text = buildString {
+            appendLine("OlaHA Telemetry Service")
+            appendLine("Version ${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})")
+            appendLine()
+            appendLine("Service status: running")
+            appendLine("API host: ${host.ifBlank { "discover via mDNS" }}")
+            appendLine("API port: 8765")
+            appendLine()
+            appendLine("Home Assistant pairing code:")
+            appendLine(pairingCode)
+            appendLine()
+            appendLine("Open Home Assistant and add OlaHA Telemetry Service.")
+            appendLine("Use mDNS discovery, then enter this code.")
+            appendLine()
+            appendLine("API key fallback:")
+            append(apiKey)
+        }
+        val qrPayload = if (host.isBlank()) {
+            "ola-scooter://pair?v=1&port=8765&code=$pairingCode"
+        } else {
+            "ola-scooter://pair?v=1&host=$host&port=8765&code=$pairingCode"
+        }
+        if (qrPayload != pairingQrPayload) {
+            pairingQrPayload = qrPayload
+            pairingQr.setImageBitmap(qrBitmap(qrPayload, pairingQrSize))
+        }
     }
 
     // --- companion live status ------------------------------------------

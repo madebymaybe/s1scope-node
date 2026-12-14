@@ -92,7 +92,8 @@ adb shell am start -n com.olaha.telemetry/com.olaha.service.MainActivity
 The activity shows service status, host/port, a 6-digit pairing code, a compact
 QR pairing payload, and the fallback API key. Home Assistant can discover the
 service over mDNS (`_ola-telemetry._tcp`) and exchange the code for the key at
-`POST /api/v1/pair`. Manual host/API-key configuration also works. See
+`POST /api/v1/pair`. The code is single-use: a successful pairing rotates it to
+a fresh code shown on screen. Manual host/API-key configuration also works. See
 [`docs/upstream-README.md`](docs/upstream-README.md) for the full description.
 
 The service is deliberately read-only: no ADB, root, arbitrary shell commands,
