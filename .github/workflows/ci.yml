@@ -47,25 +47,52 @@ jobs:
           distribution: temurin
           java-version: '25'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
+      # Use the Android SDK preinstalled on the ubuntu-latest runner.
+      # android-actions/setup-android@v3 is not used because it tries to install
+      # the legacy "tools" package, which the current cmdline-tools repository
+      # no longer provides.
       - name: Install Android SDK packages
         shell: bash
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager --install "platform-tools" "build-tools;36.0.0"
-          # compileSdk is 37. The platform package is named by API level; the
-          # newer major.minor SDK versioning uses an ".0" suffix, so try both.
-          for pkg in "platforms;android-37" "platforms;android-37.0"; do
-            sdkmanager --install "$pkg" || true
-            if ls "$ANDROID_HOME/platforms" 2>/dev/null | grep -q '^android-37'; then
-              break
-            fi
-          done
-          if ! ls "$ANDROID_HOME/platforms" | grep -q '^android-37'; then
-            echo "::error title=Android platform 37 unavailable::sdkmanager could not install a platform 37 package. Check the available package names and channel for this runner image."
+          if [ -z "${ANDROID_HOME:-}" ] && [ -n "${ANDROID_SDK_ROOT:-}" ]; then
+            export ANDROID_HOME="$ANDROID_SDK_ROOT"
+          fi
+          if [ -z "${ANDROID_HOME:-}" ]; then
+            echo "::error title=Android SDK not found::Neither ANDROID_HOME nor ANDROID_SDK_ROOT is set on this runner."
             exit 1
+          fi
+          if ! command -v sdkmanager > /dev/null 2>&1; then
+            sdkmanager_bin=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)
+            if [ -z "$sdkmanager_bin" ]; then
+              echo "::error title=sdkmanager not found::No cmdline-tools sdkmanager under $ANDROID_HOME."
+              exit 1
+            fi
+            echo "$(dirname "$sdkmanager_bin")" >> "$GITHUB_PATH"
+            PATH="$(dirname "$sdkmanager_bin"):$PATH"
+          fi
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --list > "$RUNNER_TEMP/sdk-packages.txt" 2>&1 || true
+          echo "--- platform 37 / build-tools packages offered ---"
+          grep -E 'android-37|build-tools' "$RUNNER_TEMP/sdk-packages.txt" || true
+
+          # compileSdk is 37. Depending on the SDK repository, the platform is
+          # platforms;android-37 or platforms;android-37.0 (major.minor naming).
+          platform_pkg=$(grep -oE 'platforms;android-37(\.0)?' "$RUNNER_TEMP/sdk-packages.txt" | sort -u | head -n 1)
+          if [ -z "$platform_pkg" ]; then
+            echo "::error title=Android platform 37 unavailable::sdkmanager offers neither platforms;android-37 nor platforms;android-37.0."
+            exit 1
+          fi
+
+          # Install a build-tools revision if the repository offers one; AGP can
+          # install its exact required revision itself now that licenses are
+          # accepted.
+          build_tools_pkg=$(grep -oE 'build-tools;[0-9][^ |]*' "$RUNNER_TEMP/sdk-packages.txt" | sort -uV | tail -n 1)
+          echo "Installing $platform_pkg and ${build_tools_pkg:-the AGP default build-tools}"
+          sdkmanager --install "$platform_pkg"
+          if [ -n "$build_tools_pkg" ]; then
+            sdkmanager --install "$build_tools_pkg"
           fi
 
       - name: Set up Gradle
