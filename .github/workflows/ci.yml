@@ -77,11 +77,17 @@ jobs:
           echo "--- platform 37 / build-tools packages offered ---"
           grep -E 'android-37|build-tools' "$RUNNER_TEMP/sdk-packages.txt" || true
 
-          # compileSdk is 37. Depending on the SDK repository, the platform is
-          # platforms;android-37 or platforms;android-37.0 (major.minor naming).
-          platform_pkg=$(grep -oE 'platforms;android-37(\.0)?' "$RUNNER_TEMP/sdk-packages.txt" | sort -u | head -n 1)
+          # compileSdk is 37. Google publishes platforms;android-37.<minor>
+          # (37.0, 37.1, ...) and never a bare platforms;android-37, so match the
+          # dotted form only. Prefer 37.0 (the local SDK used for this build),
+          # otherwise take the highest offered minor.
+          platform_candidates=$(grep -oE 'platforms;android-37\.[0-9]+' "$RUNNER_TEMP/sdk-packages.txt" | sort -uV)
+          platform_pkg=$(printf '%s\n' "$platform_candidates" | grep -x 'platforms;android-37\.0' | head -n 1)
           if [ -z "$platform_pkg" ]; then
-            echo "::error title=Android platform 37 unavailable::sdkmanager offers neither platforms;android-37 nor platforms;android-37.0."
+            platform_pkg=$(printf '%s\n' "$platform_candidates" | tail -n 1)
+          fi
+          if [ -z "$platform_pkg" ]; then
+            echo "::error title=Android platform 37 unavailable::sdkmanager offers no platforms;android-37.<minor> package."
             exit 1
           fi
 
