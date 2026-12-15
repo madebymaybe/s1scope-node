@@ -124,6 +124,7 @@ class TelemetryService : Service() {
                 scooterId = store.scooterId(),
                 capBytes = config.queueCapBytes,
                 evictionAllowed = config.evictionAllowed,
+                retentionMillis = config.retentionMillis(),
                 fsyncOnAppend = config.fsyncOnAppend
             )
             val sampler = CompanionSampler(
@@ -144,6 +145,9 @@ class TelemetryService : Service() {
                 queue.close()
                 return
             }
+            // Caching is decoupled from connectivity: the sampler only depends
+            // on `enabled`, never on sync/relay/phone state. Sync is an optional
+            // drain of the same queue and starts (or not) independently.
             sampler.start(scope)
             startRelaySync(config, store, queue)
             if (companionShutdown) {

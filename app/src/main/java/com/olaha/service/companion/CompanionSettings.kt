@@ -7,10 +7,11 @@ package com.olaha.service.companion
  * with spaces, colons or dashes; [CompanionSettingsValidator] normalizes it.
  */
 data class CompanionSettingsDraft(
-    val samplerEnabled: Boolean = false,
+    val samplerEnabled: Boolean = true,
     val sampleIntervalMs: String = CompanionConfig.DEFAULT_SAMPLE_INTERVAL_MS.toString(),
     val fullSnapshotEvery: String = CompanionConfig.DEFAULT_FULL_SNAPSHOT_EVERY.toString(),
     val queueCapMb: String = "500",
+    val retentionDays: String = CompanionConfig.DEFAULT_RETENTION_DAYS.toString(),
     val fsyncOnAppend: Boolean = true,
     val evictionAllowed: Boolean = true,
     val syncEnabled: Boolean = false,
@@ -26,6 +27,7 @@ enum class CompanionSettingsField {
     SAMPLE_INTERVAL,
     FULL_SNAPSHOT_EVERY,
     QUEUE_CAP,
+    RETENTION,
     RELAY_HOST,
     RELAY_PORT,
     PHONE_ID,
@@ -114,6 +116,18 @@ object CompanionSettingsValidator {
             else -> queueCapBytes = (capMb * BYTES_PER_MB).toLong()
         }
 
+        val retentionDays = draft.retentionDays.trim().toIntOrNull()
+        when {
+            retentionDays == null ->
+                errors[CompanionSettingsField.RETENTION] = "Enter a whole number of days."
+            retentionDays < CompanionConfig.MIN_RETENTION_DAYS ->
+                errors[CompanionSettingsField.RETENTION] =
+                    "Retention must be at least ${CompanionConfig.MIN_RETENTION_DAYS} day."
+            retentionDays > CompanionConfig.MAX_RETENTION_DAYS ->
+                errors[CompanionSettingsField.RETENTION] =
+                    "Retention must be at most ${CompanionConfig.MAX_RETENTION_DAYS} days."
+        }
+
         val host = draft.relayHost.trim()
         if (draft.syncEnabled && host.isEmpty()) {
             errors[CompanionSettingsField.RELAY_HOST] =
@@ -159,6 +173,7 @@ object CompanionSettingsValidator {
                 sampleIntervalMs = interval!!,
                 fullSnapshotEvery = fullEvery!!,
                 queueCapBytes = queueCapBytes!!,
+                retentionDays = retentionDays!!,
                 fsyncOnAppend = draft.fsyncOnAppend,
                 evictionAllowed = draft.evictionAllowed,
                 syncEnabled = draft.syncEnabled,

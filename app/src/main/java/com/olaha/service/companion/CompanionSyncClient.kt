@@ -55,6 +55,10 @@ data class SyncStatus(
     val deletedOnUnverifiedAcks: Long = 0,
     val uploadedThrough: Long = 0,
     val ackedThrough: Long = 0,
+    /** Wall-clock time of the last relay-confirmed upload (durable across restarts). */
+    val lastUploadWallClockMillis: Long? = null,
+    /** Wall-clock time of the last accepted phone ack (durable across restarts). */
+    val lastAckWallClockMillis: Long? = null,
     val pendingBatchBytes: Int = 0
 )
 
@@ -126,7 +130,9 @@ class CompanionSyncClient(
     private val statusRef = AtomicReference(
         SyncStatus(
             uploadedThrough = state.uploadedThrough,
-            ackedThrough = state.ackedThrough
+            ackedThrough = state.ackedThrough,
+            lastUploadWallClockMillis = state.lastUploadedAtMillis.takeIf { it > 0 },
+            lastAckWallClockMillis = state.lastAckedAtMillis.takeIf { it > 0 }
         )
     )
     private val planner = SyncBatchPlanner(records, state, randomBytes)
@@ -313,6 +319,8 @@ class CompanionSyncClient(
                     batchesUploaded = it.batchesUploaded + 1,
                     recordsUploaded = it.recordsUploaded + batch.recordCount,
                     uploadedThrough = state.uploadedThrough,
+                    lastUploadWallClockMillis =
+                        state.lastUploadedAtMillis.takeIf { at -> at > 0 },
                     pendingBatchBytes = 0
                 )
             }
@@ -328,7 +336,8 @@ class CompanionSyncClient(
                     it.retainedUnverifiedAcks + if (outcome.retained) 1 else 0,
                 deletedOnUnverifiedAcks =
                     it.deletedOnUnverifiedAcks + if (outcome.deleted) 1 else 0,
-                ackedThrough = state.ackedThrough
+                ackedThrough = state.ackedThrough,
+                lastAckWallClockMillis = state.lastAckedAtMillis.takeIf { at -> at > 0 }
             )
         }
     }

@@ -9,15 +9,25 @@ import com.olaha.protocol.ScooterId
  *
  * These live in their own preferences file, separate from the Home Assistant
  * API key / pairing state in `ola_telemetry`, so the two pipelines never share
- * credentials or enablement (ADR-0002). The companion pipeline is disabled by
- * default.
+ * credentials or enablement (ADR-0002).
+ *
+ * Caching is on by default: the sampler records rides durably whether or not a
+ * phone is reachable. Relay sync stays off until it is explicitly configured
+ * (endpoint + phone id), so enabling the pipeline opens no network path by
+ * itself.
  */
 data class CompanionConfig(
-    val enabled: Boolean = false,
+    val enabled: Boolean = true,
     val sampleIntervalMs: Long = DEFAULT_SAMPLE_INTERVAL_MS,
     /** Emit a full sample every N samples; 0 disables periodic full refreshes. */
     val fullSnapshotEvery: Int = DEFAULT_FULL_SNAPSHOT_EVERY,
     val queueCapBytes: Long = DEFAULT_QUEUE_CAP_BYTES,
+    /**
+     * How long stored records are kept before retention eviction. The byte cap
+     * is always enforced too; whichever limit is hit first evicts whole
+     * segments and writes an explicit gap record.
+     */
+    val retentionDays: Int = DEFAULT_RETENTION_DAYS,
     val fsyncOnAppend: Boolean = true,
     val evictionAllowed: Boolean = true,
 
@@ -49,6 +59,7 @@ data class CompanionConfig(
         sampleIntervalMs = sampleIntervalMs.coerceIn(MIN_SAMPLE_INTERVAL_MS, MAX_SAMPLE_INTERVAL_MS),
         fullSnapshotEvery = fullSnapshotEvery.coerceIn(0, MAX_FULL_SNAPSHOT_EVERY),
         queueCapBytes = queueCapBytes.coerceIn(MIN_QUEUE_CAP_BYTES, MAX_QUEUE_CAP_BYTES),
+        retentionDays = retentionDays.coerceIn(MIN_RETENTION_DAYS, MAX_RETENTION_DAYS),
         relayHost = relayHost.trim(),
         relayPort = relayPort.coerceIn(0, 65535),
         phoneIdHex = phoneIdHex.trim().lowercase(),
@@ -59,6 +70,9 @@ data class CompanionConfig(
             MAX_SYNC_POLL_INTERVAL_MS
         )
     )
+
+    /** The retention window in milliseconds, derived from [retentionDays]. */
+    fun retentionMillis(): Long = retentionDays.toLong() * DAY_MILLIS
 
     /** The configured phone id, or null when it is not exactly 16 bytes of hex. */
     fun phoneIdBytes(): ByteArray? {
@@ -86,6 +100,13 @@ data class CompanionConfig(
         const val MIN_QUEUE_CAP_BYTES = 64L * 1024
         const val MAX_QUEUE_CAP_BYTES = 8L * 1024 * 1024 * 1024
 
+        const val DAY_MILLIS = 24L * 60 * 60 * 1000
+
+        /** Seven days, matching the retention target for the on-scooter queue. */
+        const val DEFAULT_RETENTION_DAYS = 7
+        const val MIN_RETENTION_DAYS = 1
+        const val MAX_RETENTION_DAYS = 365
+
         const val PHONE_ID_HEX_LENGTH = 32
 
         const val DEFAULT_SYNC_BATCH_MAX_RECORDS = 64
@@ -108,7 +129,8 @@ class CompanionConfigStore(context: Context) {
         context.getSharedPreferences(CompanionConfig.PREFS_NAME, Context.MODE_PRIVATE)
 
     fun load(): CompanionConfig = CompanionConfig(
-        enabled = prefs.getBoolean(KEY_ENABLED, false),
+        // Caching is on unless it was explicitly turned off.
+        enabled = prefs.getBoolean(KEY_ENABLED, true),
         sampleIntervalMs = prefs.getLong(
             KEY_SAMPLE_INTERVAL_MS,
             CompanionConfig.DEFAULT_SAMPLE_INTERVAL_MS
@@ -120,6 +142,10 @@ class CompanionConfigStore(context: Context) {
         queueCapBytes = prefs.getLong(
             KEY_QUEUE_CAP_BYTES,
             CompanionConfig.DEFAULT_QUEUE_CAP_BYTES
+        ),
+        retentionDays = prefs.getInt(
+            KEY_RETENTION_DAYS,
+            CompanionConfig.DEFAULT_RETENTION_DAYS
         ),
         fsyncOnAppend = prefs.getBoolean(KEY_FSYNC, true),
         evictionAllowed = prefs.getBoolean(KEY_EVICTION, true),
@@ -150,6 +176,7 @@ class CompanionConfigStore(context: Context) {
             .putLong(KEY_SAMPLE_INTERVAL_MS, clean.sampleIntervalMs)
             .putInt(KEY_FULL_EVERY, clean.fullSnapshotEvery)
             .putLong(KEY_QUEUE_CAP_BYTES, clean.queueCapBytes)
+            .putInt(KEY_RETENTION_DAYS, clean.retentionDays)
             .putBoolean(KEY_FSYNC, clean.fsyncOnAppend)
             .putBoolean(KEY_EVICTION, clean.evictionAllowed)
             .putBoolean(KEY_SYNC_ENABLED, clean.syncEnabled)
@@ -187,6 +214,7 @@ class CompanionConfigStore(context: Context) {
         private const val KEY_SAMPLE_INTERVAL_MS = "sample_interval_ms"
         private const val KEY_FULL_EVERY = "full_snapshot_every"
         private const val KEY_QUEUE_CAP_BYTES = "queue_cap_bytes"
+        private const val KEY_RETENTION_DAYS = "retention_days"
         private const val KEY_FSYNC = "fsync_on_append"
         private const val KEY_EVICTION = "eviction_allowed"
         private const val KEY_SCOOTER_ID = "scooter_id_hex"

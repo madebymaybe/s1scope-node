@@ -83,6 +83,18 @@ class SyncStateStoreTest {
     }
 
     @Test
+    fun lastSyncTimesSurviveRestart() {
+        val directory = directory()
+        SyncStateStore(directory, scooterHex, phoneHex).apply {
+            markUploaded(12, atMillis = 1_111L)
+            markAcked(10, atMillis = 2_222L)
+        }
+        val reloaded = SyncStateStore(directory, scooterHex, phoneHex)
+        assertEquals(1_111L, reloaded.lastUploadedAtMillis)
+        assertEquals(2_222L, reloaded.lastAckedAtMillis)
+    }
+
+    @Test
     fun differentPhoneResetsProgress() {
         val directory = directory()
         SyncStateStore(directory, scooterHex, phoneHex).apply {

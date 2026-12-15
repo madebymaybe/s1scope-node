@@ -149,7 +149,7 @@ Reasons (`reason`):
 | Code | Reason | Meaning |
 |-----:|--------|---------|
 | 1 | `queue_eviction` | The bounded queue evicted the oldest records at its cap. |
-| 2 | `retention_expired` | Reserved for a retention window (not enforced in v1). |
+| 2 | `retention_expired` | The retention window (default 7 days, configurable) evicted the records. |
 | 3 | `operator_reset` | Reserved for an operator/factory reset. |
 | 4 | `backpressure_drop` | The queue was full with eviction disabled; the sample was dropped. |
 | 5 | `recovery_truncated` | A corrupt/truncated tail was discarded on restart; those sequences are gone. |
@@ -190,6 +190,13 @@ metadata in `queue.meta` (see `RecordQueue`):
   and a `queue_eviction` gap record is appended. With eviction disabled the
   sample is dropped and a `backpressure_drop` gap is appended (or remembered
   until space permits); the queue never crashes on a full disk.
+- Retention (default 7 days, configurable) evicts whole segments whose newest
+  record is older than the window, with a `retention_expired` gap record. Byte
+  cap and retention share one eviction path; neither ever removes a record
+  without leaving a gap that accounts for its sequence.
+- Caching is independent of connectivity: the sampler runs whenever the
+  companion pipeline is enabled, whether or not relay sync is configured or a
+  phone is reachable. Records are synced later, when one is.
 
 ## What is deliberately not here yet
 
@@ -201,7 +208,5 @@ metadata in `queue.meta` (see `RecordQueue`):
   cursor.
 - **Batching.** `EncryptedBatch.first_sequence/last_sequence` grouping and the
   gap-batch mapping.
-- **Retention.** The seven-day retention target is not enforced in v1; only the
-  byte cap evicts.
 - **Faults and richer diagnostics.** `StateStore.faults` is a list of strings;
   it has no stable numeric schema yet.

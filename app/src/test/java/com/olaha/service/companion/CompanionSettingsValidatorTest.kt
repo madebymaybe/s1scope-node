@@ -105,6 +105,22 @@ class CompanionSettingsValidatorTest {
     }
 
     @Test
+    fun retentionDaysDefaultToSevenAndAreValidated() {
+        assertEquals(7, CompanionSettingsValidator.validate(validDraft()).config!!.retentionDays)
+        assertEquals(
+            30,
+            CompanionSettingsValidator.validate(
+                validDraft().copy(retentionDays = "30")
+            ).config!!.retentionDays
+        )
+        assertError(CompanionSettingsField.RETENTION, validDraft().copy(retentionDays = "0"))
+        assertError(CompanionSettingsField.RETENTION, validDraft().copy(retentionDays = "-1"))
+        assertError(CompanionSettingsField.RETENTION, validDraft().copy(retentionDays = "400"))
+        assertError(CompanionSettingsField.RETENTION, validDraft().copy(retentionDays = "abc"))
+        assertError(CompanionSettingsField.RETENTION, validDraft().copy(retentionDays = ""))
+    }
+
+    @Test
     fun relayHostIsRequiredWhenSyncIsEnabled() {
         assertError(
             CompanionSettingsField.RELAY_HOST,

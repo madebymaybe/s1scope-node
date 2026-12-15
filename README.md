@@ -67,9 +67,11 @@ Gradle. GitHub Actions cannot be run locally; use the Gradle commands above.
 The activity also shows a **Companion pipeline settings** section, separate from
 the Home Assistant pairing state (changing it never touches the HA API key):
 
-- **Sampler** - enable/disable, sample interval (ms), full refresh every N
-  samples, queue cap (MB), fsync on append (durable but slower), and whether old
-  records may be evicted when the queue is full.
+- **Sampler** - enable/disable (on by default), sample interval (ms), full
+  refresh every N samples, queue cap (MB), retention days (default 7), fsync on
+  append (durable but slower), and whether old records may be evicted when the
+  queue is full. Caching runs even when relay sync is off or no phone is
+  reachable; records sync later.
 - **Relay sync** - enable/disable, relay host and port, TLS, and the 16-byte
   phone ID (32 hex characters) shown under *S1Scope Mobile -> Relay settings*.
 - **Live status** - sampler, queue and sync status, refreshed every second.

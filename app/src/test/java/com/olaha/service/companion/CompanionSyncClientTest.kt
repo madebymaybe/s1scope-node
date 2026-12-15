@@ -206,6 +206,8 @@ class CompanionSyncClientTest {
 
                 connection.reply(relayStored(batch.batchId))
                 awaitCondition { state.uploadedThrough == 3L }
+                awaitCondition { client.status().lastUploadWallClockMillis != null }
+                assertEquals(3L, client.status().uploadedThrough)
 
                 // Relay receipt stops retransmission only.
                 assertEquals(0L, it.status().ackThrough)

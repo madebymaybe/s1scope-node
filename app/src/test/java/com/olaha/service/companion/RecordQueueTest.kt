@@ -33,6 +33,7 @@ class RecordQueueTest {
         directory: File = directory(),
         capBytes: Long = 1_000_000,
         evictionAllowed: Boolean = true,
+        retentionMillis: Long = RecordQueue.NO_RETENTION,
         fsyncOnAppend: Boolean = false,
         maxSegmentBytes: Long = 4096,
         wallClock: () -> Long = { 1_700_000_000_000L },
@@ -42,6 +43,7 @@ class RecordQueueTest {
         scooterId = scooterId,
         capBytes = capBytes,
         evictionAllowed = evictionAllowed,
+        retentionMillis = retentionMillis,
         fsyncOnAppend = fsyncOnAppend,
         maxSegmentBytes = maxSegmentBytes,
         wallClock = wallClock,
@@ -354,6 +356,116 @@ class RecordQueueTest {
             val record = it.readRecords().single()
             assertEquals(RecordKind.GAP, record.kind)
             assertEquals(RecordPayload.Gap(1, 5, GapReason.OPERATOR_RESET), record.payload)
+        }
+    }
+
+    // --- retention (time-based eviction) ----------------------------------
+
+    @Test
+    fun retentionEvictsExpiredSegmentsWithExplicitGap() {
+        var now = 10_000L
+        val queue = queue(maxSegmentBytes = 1, retentionMillis = 1_000L, wallClock = { now })
+        queue.use {
+            repeat(5) { i -> it.append(RecordKind.SAMPLE, sample(i), now, i.toLong()) }
+            assertEquals(5L, it.status().recordCount)
+
+            now = 12_000L
+            it.append(RecordKind.SAMPLE, sample(9), now, 9L)
+
+            val status = it.status()
+            assertTrue("expected retention eviction", status.evictedRanges.isNotEmpty())
+            assertEquals(SequenceRange(1, 4), status.evictedRanges.first())
+            val gaps = it.readRecords().map { r -> r.payload }
+                .filterIsInstance<RecordPayload.Gap>()
+            assertTrue(gaps.isNotEmpty())
+            assertEquals(GapReason.RETENTION_EXPIRED, gaps.first().reason)
+            assertEquals(1L, gaps.first().firstMissingSequence)
+            assertEquals(4L, gaps.first().lastMissingSequence)
+        }
+    }
+
+    @Test
+    fun retentionRunsOnRestart() {
+        val directory = directory()
+        var now = 10_000L
+        queue(
+            directory = directory, maxSegmentBytes = 1,
+            retentionMillis = 1_000L, wallClock = { now }
+        ).use { queue ->
+            repeat(3) { i -> queue.append(RecordKind.SAMPLE, sample(i), now, i.toLong()) }
+        }
+        now = 12_000L
+        queue(
+            directory = directory, maxSegmentBytes = 1,
+            retentionMillis = 1_000L, wallClock = { now }
+        ).use { queue ->
+            val status = queue.status()
+            assertTrue(status.evictedRanges.isNotEmpty())
+            val gaps = queue.readRecords().filter { it.payload is RecordPayload.Gap }
+            assertTrue(gaps.isNotEmpty())
+            assertEquals(
+                GapReason.RETENTION_EXPIRED,
+                (gaps.first().payload as RecordPayload.Gap).reason
+            )
+        }
+    }
+
+    @Test
+    fun byteCapStillEvictsWhenRetentionIsConfigured() {
+        val now = 1_700_000_000_000L
+        val queue = queue(
+            capBytes = 400, maxSegmentBytes = 150,
+            retentionMillis = 1_000_000L, wallClock = { now }
+        )
+        queue.use {
+            repeat(30) { i -> it.append(RecordKind.SAMPLE, sample(i), now, i.toLong()) }
+            val status = it.status()
+            assertTrue("expected cap eviction", status.evictedRanges.isNotEmpty())
+            assertTrue("queue exceeded cap: ${status.bytes}", status.bytes <= 400)
+            val gap = it.readRecords()
+                .map { r -> r.payload }
+                .filterIsInstance<RecordPayload.Gap>()
+                .first()
+            assertEquals(GapReason.QUEUE_EVICTION, gap.reason)
+        }
+    }
+
+    // --- pending upload accounting ---------------------------------------
+
+    @Test
+    fun pendingRecordsExcludeAcknowledgedSegments() {
+        val queue = queue(maxSegmentBytes = 1)
+        queue.use {
+            repeat(5) { i -> it.append(RecordKind.SAMPLE, sample(i), 1L, 1L) }
+            assertEquals(5L, it.status().pendingRecords)
+            it.ackThrough(3)
+            assertEquals(2L, it.status().pendingRecords)
+        }
+    }
+
+    @Test
+    fun pendingRecordsExcludeAckedRecordsInAPartialSegment() {
+        val queue = queue(maxSegmentBytes = 1_000_000)
+        queue.use {
+            repeat(3) { i -> it.append(RecordKind.SAMPLE, sample(i), 1L, 1L) }
+            it.ackThrough(2)
+            // The segment is kept because it also holds record 3, but 1-2 are acked.
+            assertEquals(3L, it.status().recordCount)
+            assertEquals(1L, it.status().pendingRecords)
+        }
+    }
+
+    @Test
+    fun pendingRecordsSurviveRestart() {
+        val directory = directory()
+        queue(directory = directory, maxSegmentBytes = 1).use { queue ->
+            repeat(3) { i -> queue.append(RecordKind.SAMPLE, sample(i), 1L, 1L) }
+            queue.ackThrough(1)
+            assertEquals(2L, queue.status().pendingRecords)
+        }
+        queue(directory = directory, maxSegmentBytes = 1).use { queue ->
+            assertEquals(2L, queue.status().recordCount)
+            assertEquals(2L, queue.status().pendingRecords)
         }
     }
 

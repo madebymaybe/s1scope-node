@@ -53,7 +53,11 @@ class SyncStateStore(
     data class State(
         val uploadedThrough: Long = 0,
         val ackedThrough: Long = 0,
-        val pending: PendingBatch? = null
+        val pending: PendingBatch? = null,
+        /** Wall-clock time of the last relay-confirmed upload; 0 when never. */
+        val lastUploadedAtMillis: Long = 0,
+        /** Wall-clock time of the last accepted phone ack; 0 when never. */
+        val lastAckedAtMillis: Long = 0
     )
 
     private val lock = Any()
@@ -65,6 +69,12 @@ class SyncStateStore(
     val uploadedThrough: Long get() = synchronized(lock) { state.uploadedThrough }
 
     val ackedThrough: Long get() = synchronized(lock) { state.ackedThrough }
+
+    /** Wall-clock time of the last relay-confirmed upload, or 0 when never. */
+    val lastUploadedAtMillis: Long get() = synchronized(lock) { state.lastUploadedAtMillis }
+
+    /** Wall-clock time of the last accepted phone ack, or 0 when never. */
+    val lastAckedAtMillis: Long get() = synchronized(lock) { state.lastAckedAtMillis }
 
     fun pending(): PendingBatch? = synchronized(lock) { state.pending }
 
@@ -80,20 +90,30 @@ class SyncStateStore(
      * `RelayStored` received: the relay durably holds this batch. This is not a
      * phone acknowledgement, so the queue is untouched.
      */
-    fun markUploaded(lastSequence: Long) = synchronized(lock) {
+    fun markUploaded(
+        lastSequence: Long,
+        atMillis: Long = System.currentTimeMillis()
+    ) = synchronized(lock) {
         if (lastSequence <= state.uploadedThrough && state.pending == null) return@synchronized
         state = state.copy(
             uploadedThrough = maxOf(state.uploadedThrough, lastSequence),
-            pending = null
+            pending = null,
+            lastUploadedAtMillis = atMillis
         )
         persistLocked()
         pendingFile.delete()
     }
 
     /** Advances the reclaim watermark. Never moves backwards. */
-    fun markAcked(throughSequence: Long) = synchronized(lock) {
+    fun markAcked(
+        throughSequence: Long,
+        atMillis: Long = System.currentTimeMillis()
+    ) = synchronized(lock) {
         if (throughSequence <= state.ackedThrough) return@synchronized
-        state = state.copy(ackedThrough = throughSequence)
+        state = state.copy(
+            ackedThrough = throughSequence,
+            lastAckedAtMillis = atMillis
+        )
         persistLocked()
     }
 
@@ -122,7 +142,15 @@ class SyncStateStore(
             State(
                 uploadedThrough = maxOf(0L, uploaded),
                 ackedThrough = maxOf(0L, acked),
-                pending = pending
+                pending = pending,
+                lastUploadedAtMillis = maxOf(
+                    0L,
+                    properties.getProperty(KEY_LAST_UPLOADED_AT)?.toLongOrNull() ?: 0L
+                ),
+                lastAckedAtMillis = maxOf(
+                    0L,
+                    properties.getProperty(KEY_LAST_ACKED_AT)?.toLongOrNull() ?: 0L
+                )
             )
         } catch (_: Exception) {
             // Corrupt state is recoverable: re-upload from the queue.
@@ -167,6 +195,8 @@ class SyncStateStore(
             properties.setProperty(KEY_IDENTITY, identity)
             properties.setProperty(KEY_UPLOADED, state.uploadedThrough.toString())
             properties.setProperty(KEY_ACKED, state.ackedThrough.toString())
+            properties.setProperty(KEY_LAST_UPLOADED_AT, state.lastUploadedAtMillis.toString())
+            properties.setProperty(KEY_LAST_ACKED_AT, state.lastAckedAtMillis.toString())
             val pending = state.pending
             if (pending == null) {
                 properties.setProperty(KEY_PENDING, "0")
@@ -218,6 +248,8 @@ class SyncStateStore(
         private const val KEY_IDENTITY = "identity"
         private const val KEY_UPLOADED = "uploaded_through"
         private const val KEY_ACKED = "acked_through"
+        private const val KEY_LAST_UPLOADED_AT = "last_uploaded_at"
+        private const val KEY_LAST_ACKED_AT = "last_acked_at"
         private const val KEY_PENDING = "pending"
         private const val KEY_BATCH_ID = "pending_batch_id"
         private const val KEY_FIRST = "pending_first_sequence"

@@ -20,6 +20,11 @@ import kotlinx.coroutines.launch
  * catches its own non-cancellation exceptions, so the loop fails soft and keeps
  * retrying. The sampler is disabled unless `CompanionConfig.enabled` is true.
  *
+ * Connectivity independence: sampling is gated only by `enabled`. It never
+ * looks at `syncEnabled`, the relay endpoint, or whether a phone is reachable -
+ * records are cached durably first and synced later, whenever the phone shows
+ * up.
+ *
  * Threading: [sampleOnce] is serialized by an internal lock. [status] is safe
  * from any thread. Queue I/O happens on the coroutine's dispatcher (the
  * service's IO dispatcher), never on the CAN collector.

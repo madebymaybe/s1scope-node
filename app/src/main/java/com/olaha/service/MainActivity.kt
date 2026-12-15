@@ -55,6 +55,8 @@ class MainActivity : Activity() {
     private lateinit var fullRefreshError: TextView
     private lateinit var queueCapInput: EditText
     private lateinit var queueCapError: TextView
+    private lateinit var retentionDaysInput: EditText
+    private lateinit var retentionDaysError: TextView
     private lateinit var fsyncCheck: CheckBox
     private lateinit var evictionCheck: CheckBox
 
@@ -224,6 +226,7 @@ class MainActivity : Activity() {
         statusText.text = buildString {
             append("Pipeline: ").append(if (config.enabled) "enabled" else "disabled")
             append("    Sync: ").append(if (config.syncEnabled) "enabled" else "disabled")
+            append("    Retention: ").append(config.retentionDays).append(" days")
             appendLine()
             append("Relay: ").append(relayLabel(config))
             appendLine()
@@ -244,7 +247,7 @@ class MainActivity : Activity() {
                 appendLine("  not open")
             } else {
                 appendLine("  used: ${formatMb(queue.bytes)}    records: ${queue.recordCount}    segments: ${queue.segmentCount}")
-                appendLine("  oldest age: ${formatAge(queue.oldestRecordAgeMillis)}    ack through: ${queue.ackThrough}")
+                appendLine("  oldest age: ${formatAge(queue.oldestRecordAgeMillis)}    pending upload: ${queue.pendingRecords}    ack through: ${queue.ackThrough}")
                 appendLine("  newest sequence: ${queue.newestSequence}    append failures: ${queue.appendFailures}")
                 val gaps = queue.evictedRanges.size + queue.droppedRanges.size
                 appendLine("  gaps: $gaps (evicted ${queue.evictedRanges.size}, dropped ${queue.droppedRanges.size})")
@@ -257,6 +260,7 @@ class MainActivity : Activity() {
             } else {
                 appendLine("  phase: ${sync.phase}    connected: ${yesNo(sync.connected)}    running: ${yesNo(sync.running)}")
                 appendLine("  uploaded through: ${sync.uploadedThrough}    acked through: ${sync.ackedThrough}")
+                appendLine("  last successful sync: ${formatTime(sync.lastUploadWallClockMillis)}    last phone ack: ${formatTime(sync.lastAckWallClockMillis)}")
                 appendLine("  batches: ${sync.batchesUploaded}    records: ${sync.recordsUploaded}    verified acks: ${sync.verifiedAcks}")
                 appendLine("  retained unverified acks: ${sync.retainedUnverifiedAcks}    deleted on unverified: ${sync.deletedOnUnverifiedAcks}")
                 appendLine("  consecutive failures: ${sync.consecutiveFailures}    retry in: ${sync.nextRetryInMs?.let { "${it} ms" } ?: "-"}")
@@ -296,6 +300,12 @@ class MainActivity : Activity() {
             queueCapMbText(companionConfig.queueCapBytes),
             InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
         ).let { queueCapInput = it.first; queueCapError = it.second }
+        addInput(
+            group,
+            "Retention (days)",
+            companionConfig.retentionDays.toString(),
+            InputType.TYPE_CLASS_NUMBER
+        ).let { retentionDaysInput = it.first; retentionDaysError = it.second }
         fsyncCheck = addCheck(group, "fsync on append (durable, slower)", companionConfig.fsyncOnAppend)
         evictionCheck = addCheck(
             group,
@@ -351,6 +361,7 @@ class MainActivity : Activity() {
         bindMessage(sampleIntervalError, validation.errors[CompanionSettingsField.SAMPLE_INTERVAL])
         bindMessage(fullRefreshError, validation.errors[CompanionSettingsField.FULL_SNAPSHOT_EVERY])
         bindMessage(queueCapError, validation.errors[CompanionSettingsField.QUEUE_CAP])
+        bindMessage(retentionDaysError, validation.errors[CompanionSettingsField.RETENTION])
         bindMessage(relayHostError, validation.errors[CompanionSettingsField.RELAY_HOST])
         bindMessage(relayPortError, validation.errors[CompanionSettingsField.RELAY_PORT])
         bindMessage(
@@ -389,6 +400,7 @@ class MainActivity : Activity() {
         sampleIntervalMs = sampleIntervalInput.text.toString(),
         fullSnapshotEvery = fullRefreshInput.text.toString(),
         queueCapMb = queueCapInput.text.toString(),
+        retentionDays = retentionDaysInput.text.toString(),
         fsyncOnAppend = fsyncCheck.isChecked,
         evictionAllowed = evictionCheck.isChecked,
         syncEnabled = syncEnabledCheck.isChecked,

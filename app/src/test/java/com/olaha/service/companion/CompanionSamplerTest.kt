@@ -57,14 +57,81 @@ class CompanionSamplerTest {
     )
 
     @Test
-    fun disabledByDefault() {
+    fun cachingIsEnabledByDefaultButSyncIsNot() {
+        val config = CompanionConfig()
+        assertTrue("caching should be the default", config.enabled)
+        assertFalse("sync must stay off until configured", config.syncEnabled)
+        assertEquals(CompanionConfig.DEFAULT_RETENTION_DAYS, config.retentionDays)
+    }
+
+    @Test
+    fun disabledWhenConfiguredOff() {
         val sink = FakeSink()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         try {
-            val sampler = sampler(SnapshotStateStore(), sink, config = { CompanionConfig() })
+            val sampler = sampler(
+                SnapshotStateStore(), sink,
+                config = { CompanionConfig(enabled = false) }
+            )
             assertFalse(sampler.start(scope))
             assertFalse(sampler.isRunning())
             assertTrue(sink.payloads.isEmpty())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    /**
+     * Task 1: caching must not depend on connectivity. With relay sync off the
+     * sampler still records.
+     */
+    @Test
+    fun samplerRunsWithSyncDisabled() {
+        val sink = FakeSink()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val sampler = sampler(
+                SnapshotStateStore(), sink,
+                config = {
+                    CompanionConfig(
+                        enabled = true,
+                        syncEnabled = false,
+                        sampleIntervalMs = 10L
+                    )
+                }
+            )
+            assertTrue(sampler.start(scope))
+            awaitUntil(5_000) { sink.payloads.size >= 2 }
+            assertTrue(sampler.isRunning())
+            sampler.stop()
+            assertFalse(sampler.isRunning())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    /** Even a half-configured relay never gates sampling: no phone is needed. */
+    @Test
+    fun samplerRunsWhileRelayIsUnconfigured() {
+        val sink = FakeSink()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val sampler = sampler(
+                SnapshotStateStore(), sink,
+                config = {
+                    CompanionConfig(
+                        enabled = true,
+                        syncEnabled = true,
+                        relayHost = "",
+                        relayPort = 0,
+                        phoneIdHex = "",
+                        sampleIntervalMs = 10L
+                    )
+                }
+            )
+            assertTrue(sampler.start(scope))
+            awaitUntil(5_000) { sink.payloads.size >= 2 }
+            sampler.stop()
         } finally {
             scope.cancel()
         }

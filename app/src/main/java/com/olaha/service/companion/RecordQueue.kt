@@ -58,6 +58,8 @@ interface RecordSink {
 data class QueueStatus(
     val bytes: Long,
     val recordCount: Long,
+    /** Records still stored but not yet acknowledged by the phone. */
+    val pendingRecords: Long,
     val segmentCount: Int,
     val oldestSequence: Long?,
     val newestSequence: Long,
@@ -89,6 +91,9 @@ data class QueueStatus(
  * - At the cap the oldest whole segments are evicted and an explicit gap record
  *   is queued for the lost range. With eviction disabled, a sample is dropped
  *   and accounted for with a gap record instead of crashing.
+ * - When [retentionMillis] is positive, whole segments whose newest record is
+ *   older than the retention window are evicted through the same path, with a
+ *   `retention_expired` gap record. Nothing is ever dropped without a gap.
  * - All I/O happens on the caller's thread inside this lock. Callers
  *   (the sampler) run on a background dispatcher, never on the CAN collector.
  */
@@ -97,6 +102,8 @@ class RecordQueue(
     private val scooterId: ScooterId,
     private val capBytes: Long = CompanionConfig.DEFAULT_QUEUE_CAP_BYTES,
     private val evictionAllowed: Boolean = true,
+    /** Retention window; [NO_RETENTION] keeps records until the byte cap evicts them. */
+    private val retentionMillis: Long = NO_RETENTION,
     private val fsyncOnAppend: Boolean = true,
     private val maxSegmentBytes: Long = DEFAULT_SEGMENT_BYTES,
     private val wallClock: () -> Long = System::currentTimeMillis,
@@ -118,6 +125,8 @@ class RecordQueue(
     private var appendFailures = 0L
     private var closed = false
     private var nextSegmentIndex = 1
+    /** Records at or below [ackThrough] that still sit in a partly acked segment. */
+    private var ackedStoredRecords = 0L
 
     private val metaFile get() = File(directory, META_FILE)
 
@@ -140,6 +149,12 @@ class RecordQueue(
             // Retry gaps left over from an earlier eviction/drop first. This may
             // consume sequence numbers, so read the counter only afterwards.
             flushPendingGapsLocked()
+            // Enforce the time-based retention before the byte cap: both evict
+            // through the same path and both leave explicit gap records.
+            if (retentionMillis > NO_RETENTION) {
+                enforceRetentionLocked()
+                flushPendingGapsLocked()
+            }
 
             var sequence = nextSequence
             var frame = encode(sequence, kind, payload, wallClockMillis, monotonicNanos)
@@ -204,6 +219,7 @@ class RecordQueue(
             totalRecords -= segment.recordCount
             segment.file.delete()
         }
+        recountAckedStoredLocked()
         ackThrough
     }
 
@@ -213,6 +229,7 @@ class RecordQueue(
         QueueStatus(
             bytes = totalBytes,
             recordCount = totalRecords,
+            pendingRecords = (totalRecords - ackedStoredRecords).coerceAtLeast(0),
             segmentCount = segments.size,
             oldestSequence = oldest?.firstSequence,
             newestSequence = newest?.lastSequence ?: (nextSequence - 1),
@@ -291,6 +308,7 @@ class RecordQueue(
         segment.firstSequence = minOf(segment.firstSequence, sequence)
         segment.lastSequence = maxOf(segment.lastSequence, sequence)
         if (segment.oldestWallMillis == null) segment.oldestWallMillis = wall
+        segment.newestWallMillis = maxOf(segment.newestWallMillis ?: Long.MIN_VALUE, wall)
         totalBytes += frame.size
         totalRecords++
     }
@@ -319,6 +337,7 @@ class RecordQueue(
 
     // --- eviction and gaps ------------------------------------------------
 
+    /** Byte-cap eviction: frees at least [neededBytes] by dropping the oldest segments. */
     private fun evictLocked(neededBytes: Long) {
         val victims = ArrayList<Segment>()
         var projected = totalBytes
@@ -328,11 +347,37 @@ class RecordQueue(
             victims.add(segment)
             projected -= segment.bytes
         }
+        evictVictimsLocked(victims, GapReason.QUEUE_EVICTION)
+    }
+
+    /**
+     * Retention eviction: drops whole segments whose newest record is older than
+     * the retention window. The active segment is spared because it holds the
+     * newest writes; at most one segment of expired records outlives the window.
+     */
+    private fun enforceRetentionLocked() {
+        if (retentionMillis <= NO_RETENTION) return
+        val cutoff = wallClock() - retentionMillis
+        val victims = ArrayList<Segment>()
+        for (segment in segments) {
+            if (segment === active || segment.isEmpty) continue
+            val newest = segment.newestWallMillis ?: continue
+            if (newest < cutoff) victims.add(segment)
+        }
+        evictVictimsLocked(victims, GapReason.RETENTION_EXPIRED)
+    }
+
+    /**
+     * The single eviction path shared by the byte cap and retention. Every
+     * evicted range gets an explicit gap record of [reason] and the metadata is
+     * durable before any bytes are deleted, so nothing disappears silently.
+     */
+    private fun evictVictimsLocked(victims: List<Segment>, reason: GapReason) {
         if (victims.isEmpty()) return
         for (segment in victims) {
             val range = SequenceRange(segment.firstSequence, segment.lastSequence)
             addRange(evictedRanges, range)
-            addPendingGap(range, GapReason.QUEUE_EVICTION)
+            addPendingGap(range, reason)
         }
         // Durable counter + pending gap before the bytes disappear.
         persistMetaLocked()
@@ -470,6 +515,33 @@ class RecordQueue(
             flushPendingGapsLocked()
             persistMetaLocked()
         }
+        recountAckedStoredLocked()
+        // A device that was off past the retention window evicts on boot through
+        // the same path as at runtime, with explicit gap records.
+        if (retentionMillis > NO_RETENTION) {
+            enforceRetentionLocked()
+            if (flushPendingGapsLocked()) persistMetaLocked()
+        }
+    }
+
+    /**
+     * Counts records at or below [ackThrough] that still sit in the oldest
+     * (partly acked) segment. Acknowledgement deletes whole segments, so only
+     * that one segment can hold already-acked records. Keeps [QueueStatus]
+     * cheap: one bounded scan per ack, not per status read.
+     */
+    private fun recountAckedStoredLocked() {
+        ackedStoredRecords = 0
+        val oldest = segments.firstOrNull { !it.isEmpty } ?: return
+        if (oldest.firstSequence > ackThrough) return
+        readSegment(oldest.file) { record ->
+            if (record.sequence <= ackThrough) {
+                ackedStoredRecords++
+                true
+            } else {
+                false
+            }
+        }
     }
 
     /**
@@ -505,6 +577,10 @@ class RecordQueue(
                     if (segment.oldestWallMillis == null) {
                         segment.oldestWallMillis = record.wallClockMillis
                     }
+                    segment.newestWallMillis = maxOf(
+                        segment.newestWallMillis ?: Long.MIN_VALUE,
+                        record.wallClockMillis
+                    )
                     valid += header.size + length
                 }
             }
@@ -650,11 +726,16 @@ class RecordQueue(
         var bytes = 0L
         var recordCount = 0L
         var oldestWallMillis: Long? = null
+        var newestWallMillis: Long? = null
         val isEmpty: Boolean get() = recordCount == 0L
     }
 
     companion object {
         const val DEFAULT_SEGMENT_BYTES = 1L * 1024 * 1024
+
+        /** Retention disabled: records stay until the byte cap or an ack removes them. */
+        const val NO_RETENTION = 0L
+
         private const val META_FILE = "queue.meta"
         private const val SEGMENT_PREFIX = "seg-"
         private const val SEGMENT_SUFFIX = ".log"
