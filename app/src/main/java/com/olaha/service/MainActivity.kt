@@ -7,9 +7,12 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Typeface
 import android.location.LocationManager
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -42,6 +45,8 @@ class MainActivity : Activity() {
     private lateinit var companionConfig: CompanionConfig
 
     private lateinit var statusText: TextView
+    private lateinit var locationHint: TextView
+    private lateinit var locationButton: Button
     private lateinit var applyResult: TextView
 
     private lateinit var pairingText: TextView
@@ -103,23 +108,48 @@ class MainActivity : Activity() {
     }
 
     /**
-     * Asks for the location permission once. A denial is harmless: the
-     * location sampler simply never registers and the status line says so.
+     * Asks for location access, in the order the platform requires: fine/coarse
+     * first, then background location as a separate step. A denial is harmless:
+     * the location sampler simply never registers and the status line says so.
      */
     private fun requestLocationPermissionIfNeeded() {
-        if (ContextCompat.checkSelfPermission(
-                this, Manifest.permission.ACCESS_FINE_LOCATION
-            ) == PackageManager.PERMISSION_GRANTED
+        if (!LocationPermissions.hasForeground(
+                hasPermission(Manifest.permission.ACCESS_FINE_LOCATION),
+                hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
+            )
         ) {
+            requestPermissions(
+                arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+                ),
+                REQUEST_LOCATION_PERMISSION
+            )
             return
         }
-        requestPermissions(
-            arrayOf(
-                Manifest.permission.ACCESS_FINE_LOCATION,
-                Manifest.permission.ACCESS_COARSE_LOCATION
-            ),
-            REQUEST_LOCATION_PERMISSION
+        requestBackgroundLocationStep()
+    }
+
+    /**
+     * Background location must be asked for separately. On Android 10 the
+     * system shows a dialog ("Allow all the time"); on Android 11+ only the
+     * settings screen can grant it, so the status section explains that and
+     * offers a button instead of firing a request that the system ignores.
+     */
+    private fun requestBackgroundLocationStep() {
+        val state = LocationPermissions.backgroundState(
+            Build.VERSION.SDK_INT,
+            hasPermission(Manifest.permission.ACCESS_FINE_LOCATION),
+            hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION),
+            hasPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
         )
+        if (state == LocationPermissions.BackgroundState.REQUESTABLE) {
+            requestPermissions(
+                arrayOf(Manifest.permission.ACCESS_BACKGROUND_LOCATION),
+                REQUEST_BACKGROUND_LOCATION
+            )
+        }
+        refreshLocationPermissionUi()
     }
 
     override fun onRequestPermissionsResult(
@@ -128,7 +158,81 @@ class MainActivity : Activity() {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQUEST_LOCATION_PERMISSION) refreshCompanionStatus()
+        when (requestCode) {
+            // Foreground was just decided: continue with the background step.
+            REQUEST_LOCATION_PERMISSION -> requestBackgroundLocationStep()
+            REQUEST_BACKGROUND_LOCATION -> refreshLocationPermissionUi()
+        }
+        refreshCompanionStatus()
+    }
+
+    private fun hasPermission(permission: String): Boolean =
+        ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+
+    /** Status line plus one action for the current location-permission state. */
+    private fun refreshLocationPermissionUi() {
+        if (!::locationHint.isInitialized) return
+        val state = LocationPermissions.backgroundState(
+            Build.VERSION.SDK_INT,
+            hasPermission(Manifest.permission.ACCESS_FINE_LOCATION),
+            hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION),
+            hasPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+        )
+        when (state) {
+            LocationPermissions.BackgroundState.GRANTED -> {
+                locationHint.text = "Location: foreground and background access granted."
+                locationButton.visibility = View.GONE
+            }
+            LocationPermissions.BackgroundState.REQUESTABLE -> {
+                locationHint.text =
+                    "Location: foreground only. Allow background location so GPS keeps " +
+                        "working with the screen off."
+                locationButton.text = "Allow background location"
+                locationButton.visibility = View.VISIBLE
+            }
+            LocationPermissions.BackgroundState.SETTINGS_REQUIRED -> {
+                locationHint.text =
+                    "Location: foreground only. For GPS in the background set Location to " +
+                        "\"Allow all the time\" in the app settings."
+                locationButton.text = "Open app settings"
+                locationButton.visibility = View.VISIBLE
+            }
+            LocationPermissions.BackgroundState.NOT_APPLICABLE -> {
+                locationHint.text =
+                    "Location: not granted. GPS stays unavailable until location access is allowed."
+                locationButton.text = "Allow location"
+                locationButton.visibility = View.VISIBLE
+            }
+        }
+    }
+
+    private fun onLocationButtonClick() {
+        val state = LocationPermissions.backgroundState(
+            Build.VERSION.SDK_INT,
+            hasPermission(Manifest.permission.ACCESS_FINE_LOCATION),
+            hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION),
+            hasPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+        )
+        when (state) {
+            LocationPermissions.BackgroundState.REQUESTABLE -> requestPermissions(
+                arrayOf(Manifest.permission.ACCESS_BACKGROUND_LOCATION),
+                REQUEST_BACKGROUND_LOCATION
+            )
+            LocationPermissions.BackgroundState.SETTINGS_REQUIRED -> startActivity(
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", packageName, null)
+                )
+            )
+            LocationPermissions.BackgroundState.NOT_APPLICABLE -> requestPermissions(
+                arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+                ),
+                REQUEST_LOCATION_PERMISSION
+            )
+            LocationPermissions.BackgroundState.GRANTED -> Unit
+        }
     }
 
     /** Human-readable GPS state for the status section; never throws. */
@@ -271,6 +375,16 @@ class MainActivity : Activity() {
             text = "Waiting for the telemetry service..."
         }
         group.addView(statusText)
+        locationHint = TextView(this).apply {
+            textSize = 12f
+            setPadding(16, 8, 16, 0)
+        }
+        group.addView(locationHint)
+        locationButton = Button(this).apply {
+            setOnClickListener { onLocationButtonClick() }
+        }
+        group.addView(locationButton)
+        refreshLocationPermissionUi()
         return group
     }
 
@@ -342,6 +456,7 @@ class MainActivity : Activity() {
                 appendLine("  last error: ${localSync.lastError ?: "none"}")
             }
         }
+        refreshLocationPermissionUi()
     }
 
     // --- companion settings ---------------------------------------------
@@ -650,6 +765,7 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQUEST_LOCATION_PERMISSION = 1001
+        private const val REQUEST_BACKGROUND_LOCATION = 1002
         private const val STATUS_REFRESH_MS = 1_000L
         private val TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.US)
         private val ERROR_COLOR = 0xFFB00020.toInt()

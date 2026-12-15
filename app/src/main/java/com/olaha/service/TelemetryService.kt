@@ -1,14 +1,19 @@
 package com.olaha.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.google.protobuf.Empty
 import com.olaha.protocol.ScooterId
 import com.olaha.service.companion.CompanionConfig
@@ -62,6 +67,8 @@ class TelemetryService : Service() {
     @Volatile private var companionSync: CompanionSyncClient? = null
     @Volatile private var companionTransport: RelayTransport? = null
     @Volatile private var companionLocalSync: LocalSyncServer? = null
+    /** Last foregroundServiceType passed to startForeground (0 below API 29). */
+    @Volatile private var foregroundType = 0
 
     override fun onCreate() {
         super.onCreate()
@@ -78,7 +85,7 @@ class TelemetryService : Service() {
             Log.e(TAG, "pairing code unavailable: pairing state could not be persisted")
         }
         createChannel()
-        startForeground(NOTIFICATION_ID, notification())
+        applyForegroundServiceType()
         api = ApiServer(
             state = state,
             apiKey = apiKey(this),
@@ -101,9 +108,62 @@ class TelemetryService : Service() {
         locationSampler = LocationSampler(
             source = AndroidLocationSource(this),
             state = state,
-            onFixApplied = { snapshots.captureFrom(state) }
+            onFixApplied = { snapshots.captureFrom(state) },
+            onLocationAccessAvailable = { applyForegroundServiceType() }
         ).also { it.start(scope) }
     }
+
+    /**
+     * Runs the service with the foreground type that matches what it is doing:
+     * `dataSync` always, `location` additionally on API 29+ once a location
+     * permission is held. On API 29 a foreground service only keeps receiving
+     * GPS in the background when its type includes `location`, and on API 34+
+     * passing a type without its permission throws.
+     *
+     * Called at start and again when the sampler first sees a permission, so
+     * the type is in place before `requestLocationUpdates`.
+     */
+    private fun applyForegroundServiceType() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION_ID, notification())
+            return
+        }
+        val type = LocationPermissions.foregroundServiceType(
+            Build.VERSION.SDK_INT, hasForegroundLocationPermission()
+        )
+        if (type == foregroundType) return
+        try {
+            startForeground(NOTIFICATION_ID, notification(), type)
+            foregroundType = type
+            Log.i(
+                TAG,
+                "foreground service type=$type " +
+                    "(location=${type and ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION != 0})"
+            )
+        } catch (error: RuntimeException) {
+            // A while-in-use type can be rejected when the service was started
+            // from the background (for example at boot on API 34+). Keep the
+            // service alive as dataSync; GPS then waits for a UI start.
+            Log.w(TAG, "startForeground rejected type=$type; falling back to dataSync", error)
+            if (type != ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification(),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+                foregroundType = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            }
+        }
+    }
+
+    private fun hasForegroundLocationPermission(): Boolean = LocationPermissions.hasForeground(
+        ContextCompat.checkSelfPermission(
+            this, Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED,
+        ContextCompat.checkSelfPermission(
+            this, Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+    )
 
     /**
      * Starts the optional companion pipeline. Any failure here is contained:

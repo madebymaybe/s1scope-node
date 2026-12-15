@@ -31,6 +31,8 @@ class LocationSamplerTest {
         var startCalls = 0
         var stopCalls = 0
         var callback: ((LocationFix) -> Unit)? = null
+        /** Runs inside [start], so a test can assert call ordering. */
+        var onStart: (() -> Unit)? = null
 
         override fun hasPermission(): Boolean = permission
         override fun providerName(): String? = provider
@@ -38,6 +40,7 @@ class LocationSamplerTest {
         override fun lastKnownFix(): LocationFix? = lastFix
         override fun start(onFix: (LocationFix) -> Unit): Boolean {
             startCalls++
+            onStart?.invoke()
             if (!startResult) return false
             callback = onFix
             return true
@@ -227,6 +230,62 @@ class LocationSamplerTest {
             sampler.start(scope)
             assertEquals(16.991393, state.latitude!!, 0.0)
             assertEquals(1.0, state.locationFixAgeSeconds!!, 1e-9)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun locationAccessIsAnnouncedBeforeUpdatesAreRequested() {
+        val events = mutableListOf<String>()
+        val source = FakeLocationSource()
+        source.onStart = { events += "start" }
+        val sampler = LocationSampler(
+            source = source,
+            state = StateStore(),
+            onLocationAccessAvailable = { events += "announce" },
+            elapsedRealtimeNanos = { 10_000_000_000L },
+            retryIntervalMs = 60_000L
+        )
+        val scope = scope()
+        try {
+            sampler.start(scope)
+            // The service must have the location foreground type in place
+            // before requestLocationUpdates, or API 29 delivers no callbacks.
+            assertEquals(listOf("announce", "start"), events)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun deniedPermissionDoesNotAnnounceLocationAccess() {
+        var announced = false
+        val sampler = LocationSampler(
+            source = FakeLocationSource(permission = false),
+            state = StateStore(),
+            onLocationAccessAvailable = { announced = true },
+            elapsedRealtimeNanos = { 10_000_000_000L },
+            retryIntervalMs = 60_000L
+        )
+        val scope = scope()
+        try {
+            sampler.start(scope)
+            assertFalse(announced)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun failedRegistrationLeavesSamplerUnregistered() {
+        val source = FakeLocationSource(startResult = false)
+        val sampler = sampler(source, StateStore())
+        val scope = scope()
+        try {
+            sampler.start(scope)
+            assertFalse(sampler.isRegistered())
+            assertEquals(1, source.startCalls)
         } finally {
             scope.cancel()
         }

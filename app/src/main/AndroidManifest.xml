@@ -3,10 +3,20 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- Required on API 34+ to run the service with foregroundServiceType=location. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- Read-only GPS fix for the telemetry state and companion records. -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <!--
+        GPS while the app is not in front (screen off, launcher showing).
+        Requested at runtime as a separate step: on Android 10 the system shows
+        a dialog, on Android 11+ it can only be granted from app settings
+        ("Allow all the time"). No maxSdkVersion: the permission still exists
+        and is still required on newer releases.
+    -->
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
     <!-- The head unit has GPS, but the app must still run on a device without it. -->
     <uses-feature android:name="android.hardware.location.gps" android:required="false" />
 
@@ -25,7 +35,7 @@
         <service
             android:name="com.olaha.service.TelemetryService"
             android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:foregroundServiceType="location|dataSync" />
         <receiver
             android:name="com.olaha.service.BootReceiver"
             android:exported="true">

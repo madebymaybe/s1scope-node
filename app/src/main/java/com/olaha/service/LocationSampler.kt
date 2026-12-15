@@ -9,12 +9,14 @@ import android.location.LocationManager
 import android.os.Bundle
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 /**
  * One GPS fix, decoupled from `android.location.Location` so it can be faked
@@ -129,9 +131,11 @@ class AndroidLocationSource(private val context: Context) : LocationSource {
             )
             listener = newListener
             true
-        } catch (_: SecurityException) {
+        } catch (error: SecurityException) {
+            Log.w(TAG, "gps requestLocationUpdates denied for provider=${LocationManager.GPS_PROVIDER}", error)
             false
-        } catch (_: IllegalArgumentException) {
+        } catch (error: IllegalArgumentException) {
+            Log.w(TAG, "gps requestLocationUpdates rejected for provider=${LocationManager.GPS_PROVIDER}", error)
             false
         }
     }
@@ -156,6 +160,9 @@ class AndroidLocationSource(private val context: Context) : LocationSource {
         /** About one fix per second is plenty for a scooter. */
         const val MIN_TIME_MS = 1_000L
         const val MIN_DISTANCE_M = 0f
+
+        /** Same tag as the service, so `adb logcat -s OlaTelemetry` sees everything. */
+        private const val TAG = "OlaTelemetry"
     }
 }
 
@@ -178,6 +185,14 @@ class LocationSampler(
     private val state: StateStore,
     /** Called after a fix is applied, so the service can publish a snapshot. */
     private val onFixApplied: () -> Unit = {},
+    /**
+     * Called once, synchronously, the first time a location permission is seen
+     * and before updates are requested. The service uses it to add the
+     * `location` foreground service type - on API 29 the type must already be
+     * set when `requestLocationUpdates` runs, or no callbacks arrive while the
+     * app is in the background.
+     */
+    private val onLocationAccessAvailable: () -> Unit = {},
     private val elapsedRealtimeNanos: () -> Long = { SystemClock.elapsedRealtimeNanos() },
     private val retryIntervalMs: Long = RETRY_INTERVAL_MS
 ) {
@@ -185,6 +200,14 @@ class LocationSampler(
 
     @Volatile
     private var registered = false
+
+    /** True once [onLocationAccessAvailable] has been delivered. */
+    @Volatile
+    private var locationAccessNotified = false
+
+    /** Last state logged by the retry loop, so a 5 s retry does not spam logcat. */
+    @Volatile
+    private var lastLoggedState: String? = null
 
     /** @return true when a sampler loop was launched. */
     fun start(scope: CoroutineScope): Boolean {
@@ -222,6 +245,13 @@ class LocationSampler(
             } else {
                 null
             }
+        // Debug level, never the coordinates: provider and fix age only, so a
+        // logcat check can tell a real callback from a silent listener.
+        Log.d(
+            TAG,
+            "gps fix provider=${fix.provider} age=${formatAge(ageSeconds)} " +
+                "accuracy=${fix.accuracyM?.let { formatMetres(it) } ?: "unknown"}"
+        )
         state.applyLocationFix(fix, ageSeconds)
         onFixApplied()
     }
@@ -229,20 +259,45 @@ class LocationSampler(
     private fun tryRegister() {
         if (!source.hasPermission()) {
             state.locationProvider = null
+            logState("gps sampler: no location permission; waiting")
             return
+        }
+        if (!locationAccessNotified) {
+            locationAccessNotified = true
+            onLocationAccessAvailable()
         }
         val provider = source.providerName()
         if (provider == null) {
             state.locationProvider = null
+            logState("gps sampler: no gps provider on this device")
             return
         }
         state.locationProvider = provider
-        if (!source.isProviderEnabled()) return
+        if (!source.isProviderEnabled()) {
+            logState("gps sampler: provider=$provider disabled")
+            return
+        }
         if (source.start(::onFix)) {
             registered = true
+            logState("gps listener registered provider=$provider")
             source.lastKnownFix()?.let(::onFix)
+        } else {
+            logState("gps listener registration failed provider=$provider")
         }
     }
+
+    /** Logs each distinct state once; the retry loop runs every few seconds. */
+    private fun logState(message: String) {
+        if (message == lastLoggedState) return
+        lastLoggedState = message
+        Log.i(TAG, message)
+    }
+
+    private fun formatAge(seconds: Double?): String =
+        seconds?.let { String.format(Locale.US, "%.1fs", it) } ?: "unknown"
+
+    private fun formatMetres(value: Double): String =
+        String.format(Locale.US, "%.1fm", value)
 
     private fun stopUpdates() {
         if (!registered) return
@@ -252,5 +307,6 @@ class LocationSampler(
 
     companion object {
         private const val RETRY_INTERVAL_MS = 5_000L
+        private const val TAG = "OlaTelemetry"
     }
 }
