@@ -155,6 +155,46 @@ class RecordQueueTest {
         }
     }
 
+    /**
+     * A segment written before the record schema moved to v2: version byte 1,
+     * fields 1 (battery percent), 9 (battery current), 19 (pack temperature)
+     * and 25 (connected). Recovery must still decode it and continue after it.
+     */
+    @Test
+    fun legacyV1SegmentRecoversAndDecodes() {
+        val directory = directory()
+        directory.mkdirs()
+        val v1Frame = CompanionEncoding.fromHex(
+            "00000050" + "30ea3484" +
+                "010100000102030405060708090a0b0c0d0e0f" +
+                "0000000000000001" + "00000000075bcd15" + "0000018bcfe56800" +
+                "0023" + "0104" +
+                "0101" + "404fc00000000000" +
+                "0901" + "c028800000000000" +
+                "1301" + "403f800000000000" +
+                "190301"
+        )
+        File(directory, "seg-000001.log").writeBytes(v1Frame)
+
+        queue(directory = directory).use { queue ->
+            val record = queue.readRecords().single()
+            assertEquals(1L, record.sequence)
+            val fields = (record.payload as RecordPayload.Sample).fields
+            assertEquals(listOf(1, 9, 19, 25), fields.map { it.id })
+            assertEquals(
+                FieldValue.F64(-12.25),
+                fields.first { it.id == SampleFieldId.BATTERY_CURRENT }.value
+            )
+            assertEquals(
+                FieldValue.F64(31.5),
+                fields.first { it.id == SampleFieldId.PACK_TEMPERATURE_C }.value
+            )
+            // The old record keeps its sequence; new appends are v2 and continue.
+            val next = queue.append(RecordKind.SAMPLE, sample(), 1L, 1L)
+            assertEquals(2L, (next as AppendResult.Stored).sequence)
+        }
+    }
+
     @Test
     fun emptyQueueRecoversAtSequenceOne() {
         val directory = directory()

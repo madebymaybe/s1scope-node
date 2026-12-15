@@ -1,15 +1,18 @@
 # Companion record schema
 
-**Status: v1 implemented in `scooter-service`.** This document describes the
-on-scooter record format produced by the companion sampler and stored in the
-durable queue. It is deliberately independent of transport: a future encrypted
-batch envelope (`docs/SECURITY_CONTRACT.md`) wraps these exact bytes, and the
-phone-side interpretation of them is future work.
+**Status: v2 implemented in `scooter-service`; v1 still decodes.** This
+document describes the on-scooter record format produced by the companion
+sampler and stored in the durable queue. It is deliberately independent of
+transport: a future encrypted batch envelope (`docs/SECURITY_CONTRACT.md`)
+wraps these exact bytes, and the phone-side interpretation of them is future
+work.
 
 ## Goals
 
 - **Versioned.** A version byte is the first byte of every record body, so the
-  layout can evolve while old phones keep ignoring what they do not know.
+  layout can evolve while old phones keep ignoring what they do not know. The
+  decoder accepts every supported version (`1..2` today); the encoder writes
+  the newest.
 - **Compact.** A sample encodes only changed signals (deltas), not the full
   `/api/v1/state` JSON response. At a 5 s cadence an idle scooter costs roughly
   60 bytes per record.
@@ -43,13 +46,16 @@ The length + checksum prefix is what makes restart recovery safe: a torn write
 (power loss, full disk) leaves an incomplete or checksum-mismatched tail, which
 the queue truncates. A frame is never partially trusted.
 
-## Body layout (version 1)
+## Body layout (versions 1 and 2)
+
+The body layout is identical in v1 and v2. v2 only extends the sample field-id
+registry; it adds no header or payload bytes.
 
 | Offset | Field           | Type     | Notes |
 |-------:|-----------------|----------|-------|
-| 0      | `version`       | `u8`     | `1`. Any other value is rejected. |
+| 0      | `version`       | `u8`     | `1` = legacy, `2` = current. Decoder accepts `1..2`; `0` and `3+` are rejected. |
 | 1      | `kind`          | `u8`     | `1` = sample, `2` = gap. |
-| 2      | `flags`         | `u8`     | Reserved; must be `0` in v1. |
+| 2      | `flags`         | `u8`     | Reserved; must be `0`. |
 | 3      | `scooter_id`    | `[16]`   | Random per-installation id, separate from HA credentials. |
 | 19     | `sequence`      | `u64`    | `>= 1`; `0` is reserved and means "nothing". |
 | 27     | `monotonic_ns`  | `u64`    | Device monotonic clock (`System.nanoTime`), ordering within a boot. |
@@ -95,8 +101,8 @@ Field registry (ids are permanent; new signals get new ids):
 | 5  | `range_km` | F64 |
 | 6  | `range_eco_km` | F64 |
 | 7  | `range_sport_km` | F64 |
-| 8  | `pack_voltage` | F64 |
-| 9  | `battery_current` | F64 |
+| 8  | `pack_voltage` (V) | F64 |
+| 9  | `battery_current` (A, positive = charging) | F64 |
 | 10 | `charging` | BOOL |
 | 11 | `charging_power_w` | F64 |
 | 12 | `charging_rate_percent` | F64 |
@@ -106,7 +112,7 @@ Field registry (ids are permanent; new signals get new ids):
 | 16 | `vehicle_mode` | ENUM |
 | 17 | `motor_temperature_c` | F64 |
 | 18 | `controller_temperature_c` | F64 |
-| 19 | `pack_temperature_c` | F64 |
+| 19 | `pack_temperature_c` (C) | F64 |
 | 20 | `pack_temperature_min_c` | F64 |
 | 21 | `pack_temperature_max_c` | F64 |
 | 22 | `pdu_temperature_c` | F64 |
@@ -114,6 +120,17 @@ Field registry (ids are permanent; new signals get new ids):
 | 24 | `frames_per_second` | I64 |
 | 25 | `connected` | BOOL |
 | 26 | `telemetry_status` | ENUM |
+| 27 | `charging_current_a` (A, >= 0) | F64 |
+| 28 | `cell_voltage_min_v` (V) | F64 |
+| 29 | `cell_voltage_max_v` (V) | F64 |
+| 30 | `charging_voltage_v` (V) | F64 |
+
+Ids are permanent: a signal keeps its id and its unit forever. Ids 9 and 19
+already carried battery current and pack temperature in v1, so v2 did **not**
+duplicate them under new numbers; `charging_current_a` and the cell/charger
+voltages were the genuinely missing health signals. The head unit stores SI
+values (`StateStore` normalizes CAN frames to A, V and C), so the sampler does
+no scaling - the recorded number is the same one `/api/v1/state` exposes.
 
 `enum` registries:
 
@@ -121,6 +138,25 @@ Field registry (ids are permanent; new signals get new ids):
   `3` active.
 - `vehicle_mode`: `0` unknown, `1` parked, `2` normal, `3` sport, `4` custom,
   `5` reverse, `6` eco, `7` hyper.
+
+## Versioning and compatibility
+
+- The version byte is per record, not per file or batch. A queue can hold a mix
+  of v1 and v2 records; each frame is decoded independently.
+- v1 and v2 share the body and payload layout. v2 only adds field ids 27-30.
+- The decoder accepts `1..2` and rejects `0` and `3+` with
+  `UnsupportedRecordVersionException`. Rejection is per record: the queue stops
+  at an unreadable frame instead of misreading it.
+- Field ids are append-only and are never renumbered or reused. Unknown ids
+  decode as ordinary `(id, value)` pairs and survive a decode/re-encode, so a
+  receiver that predates a signal simply ignores it. Unknown field *types* are
+  still rejected because their length cannot be known.
+- A record queued by a v1 build recovers after an upgrade: restart recovery
+  scans and decodes it with the same codec, and the sequence counter continues
+  after the newest stored record. Old records are shipped exactly as written;
+  the queue never rewrites them.
+- New ids (27+) can only appear in v2 records. A v1 record containing one would
+  be malformed by definition.
 
 ### Delta encoding
 

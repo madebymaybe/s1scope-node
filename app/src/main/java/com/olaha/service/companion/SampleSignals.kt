@@ -34,7 +34,16 @@ enum class VehicleMode(val code: Int, val label: String) {
     }
 }
 
-/** Maps a [TelemetrySnapshot] into schema fields, sorted by field id. */
+/**
+ * Maps a [TelemetrySnapshot] into schema fields, sorted by field id.
+ *
+ * No unit conversion happens here: [com.olaha.service.StateStore] already
+ * normalizes every value to SI units as the CAN frames are decoded -
+ * amperes (A), volts (V), degrees Celsius (C), km/h, km, percent. This mapping
+ * only copies non-null values into their stable [SampleFieldId]s, so the
+ * recorded value is exactly what the rest of the app exposes over
+ * `/api/v1/state`.
+ */
 object SampleSignals {
 
     fun fields(snapshot: TelemetrySnapshot): Map<Int, FieldValue> {
@@ -49,7 +58,15 @@ object SampleSignals {
         snapshot.rangeEcoKm?.let { fields[SampleFieldId.RANGE_ECO_KM] = FieldValue.F64(it) }
         snapshot.rangeSportKm?.let { fields[SampleFieldId.RANGE_SPORT_KM] = FieldValue.F64(it) }
         snapshot.packVoltage?.let { fields[SampleFieldId.PACK_VOLTAGE] = FieldValue.F64(it) }
+        // Amperes, signed by the BMS: positive charging, negative discharging.
         snapshot.batteryCurrent?.let { fields[SampleFieldId.BATTERY_CURRENT] = FieldValue.F64(it) }
+        // Charger output, already clamped to >= 0 A upstream.
+        snapshot.chargingCurrentA?.let {
+            fields[SampleFieldId.CHARGING_CURRENT_A] = FieldValue.F64(it)
+        }
+        snapshot.chargingVoltageV?.let {
+            fields[SampleFieldId.CHARGING_VOLTAGE_V] = FieldValue.F64(it)
+        }
         snapshot.charging?.let { fields[SampleFieldId.CHARGING] = FieldValue.Bool(it) }
         snapshot.chargingPowerW?.let {
             fields[SampleFieldId.CHARGING_POWER_W] = FieldValue.F64(it)
@@ -72,6 +89,7 @@ object SampleSignals {
         snapshot.controllerTemperatureC?.let {
             fields[SampleFieldId.CONTROLLER_TEMPERATURE_C] = FieldValue.F64(it)
         }
+        // Degrees Celsius, as reported by the BMS.
         snapshot.packTemperatureC?.let {
             fields[SampleFieldId.PACK_TEMPERATURE_C] = FieldValue.F64(it)
         }
@@ -86,6 +104,13 @@ object SampleSignals {
         }
         snapshot.cellVoltageDeltaMv?.let {
             fields[SampleFieldId.CELL_VOLTAGE_DELTA_MV] = FieldValue.F64(it)
+        }
+        // Volts, straight from the BMS cell report (min/max across the pack).
+        snapshot.cellVoltageMinV?.let {
+            fields[SampleFieldId.CELL_VOLTAGE_MIN_V] = FieldValue.F64(it)
+        }
+        snapshot.cellVoltageMaxV?.let {
+            fields[SampleFieldId.CELL_VOLTAGE_MAX_V] = FieldValue.F64(it)
         }
         fields[SampleFieldId.FRAMES_PER_SECOND] = FieldValue.I64(snapshot.framesPerSecond.toLong())
         fields[SampleFieldId.CONNECTED] = FieldValue.Bool(snapshot.connected)

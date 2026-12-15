@@ -27,6 +27,8 @@ data class TelemetrySnapshot(
     val rangeSportKm: Double?,
     val packVoltage: Double?,
     val batteryCurrent: Double?,
+    val chargingCurrentA: Double?,
+    val chargingVoltageV: Double?,
     val charging: Boolean?,
     val chargingPowerW: Double?,
     val chargingRatePercent: Double?,
@@ -41,6 +43,8 @@ data class TelemetrySnapshot(
     val packTemperatureMaxC: Double?,
     val pduTemperatureC: Double?,
     val cellVoltageDeltaMv: Double?,
+    val cellVoltageMinV: Double?,
+    val cellVoltageMaxV: Double?,
     val framesPerSecond: Int
 ) {
     companion object {
@@ -58,6 +62,8 @@ data class TelemetrySnapshot(
             rangeSportKm = null,
             packVoltage = null,
             batteryCurrent = null,
+            chargingCurrentA = null,
+            chargingVoltageV = null,
             charging = null,
             chargingPowerW = null,
             chargingRatePercent = null,
@@ -72,6 +78,8 @@ data class TelemetrySnapshot(
             packTemperatureMaxC = null,
             pduTemperatureC = null,
             cellVoltageDeltaMv = null,
+            cellVoltageMinV = null,
+            cellVoltageMaxV = null,
             framesPerSecond = 0
         )
     }
@@ -121,6 +129,8 @@ class SnapshotStateStore(
             rangeSportKm = state.rangeSportKm,
             packVoltage = state.packVoltage,
             batteryCurrent = state.batteryCurrent,
+            chargingCurrentA = state.chargingCurrentA,
+            chargingVoltageV = state.chargingVoltageV,
             charging = state.charging,
             chargingPowerW = state.chargingPowerW,
             chargingRatePercent = state.chargingRatePercent,
@@ -135,6 +145,8 @@ class SnapshotStateStore(
             packTemperatureMaxC = state.packTemperatureMaxC,
             pduTemperatureC = state.pduTemperatureC,
             cellVoltageDeltaMv = state.cellVoltageDeltaMv,
+            cellVoltageMinV = state.cellVoltageMinV,
+            cellVoltageMaxV = state.cellVoltageMaxV,
             framesPerSecond = state.framesPerSecond
         )
     }
