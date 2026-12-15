@@ -19,7 +19,9 @@ data class CompanionSettingsDraft(
     val relayPort: String = "",
     val relayTls: Boolean = false,
     val phoneIdHex: String = "",
-    val syncDeleteOnUnverifiedAck: Boolean = false
+    val syncDeleteOnUnverifiedAck: Boolean = false,
+    val localSyncEnabled: Boolean = false,
+    val localSyncPort: String = CompanionConfig.DEFAULT_LOCAL_SYNC_PORT.toString()
 )
 
 /** Form fields that can carry an inline error or warning. */
@@ -30,6 +32,7 @@ enum class CompanionSettingsField {
     RETENTION,
     RELAY_HOST,
     RELAY_PORT,
+    LOCAL_SYNC_PORT,
     PHONE_ID,
     SYNC
 }
@@ -147,11 +150,11 @@ object CompanionSettingsValidator {
         }
 
         // The phone id is editable, so a bad value blocks saving instead of
-        // being saved silently. Sync must never be enabled without a usable
-        // recipient id. A blank id is fine while sync is off.
+        // being saved silently. Either delivery path must never be enabled
+        // without a usable recipient id. A blank id is fine while both are off.
         val phoneId = normalizePhoneId(draft.phoneIdHex)
         when {
-            phoneId.isEmpty() && draft.syncEnabled ->
+            phoneId.isEmpty() && (draft.syncEnabled || draft.localSyncEnabled) ->
                 errors[CompanionSettingsField.PHONE_ID] =
                     "Phone ID is required when sync is enabled."
             phoneId.isNotEmpty() && phoneId.length != CompanionConfig.PHONE_ID_HEX_LENGTH ->
@@ -162,7 +165,20 @@ object CompanionSettingsValidator {
                     "Phone ID may only contain hex digits 0-9 and a-f."
         }
 
-        if (draft.syncEnabled && !draft.samplerEnabled) {
+        val localPortText = draft.localSyncPort.trim()
+        val localPort = if (localPortText.isEmpty()) null else localPortText.toIntOrNull()
+        when {
+            localPortText.isNotEmpty() && localPort == null ->
+                errors[CompanionSettingsField.LOCAL_SYNC_PORT] = "Port must be a whole number."
+            localPort != null && localPort !in 1..65535 ->
+                errors[CompanionSettingsField.LOCAL_SYNC_PORT] =
+                    "Port must be between 1 and 65535."
+            draft.localSyncEnabled && localPortText.isEmpty() ->
+                errors[CompanionSettingsField.LOCAL_SYNC_PORT] =
+                    "Local sync port is required when local sync is enabled."
+        }
+
+        if ((draft.syncEnabled || draft.localSyncEnabled) && !draft.samplerEnabled) {
             warnings[CompanionSettingsField.SYNC] =
                 "Sync only starts while the companion pipeline is enabled."
         }
@@ -181,7 +197,9 @@ object CompanionSettingsValidator {
                 relayPort = port ?: 0,
                 relayTls = draft.relayTls,
                 phoneIdHex = phoneId,
-                syncDeleteOnUnverifiedAck = draft.syncDeleteOnUnverifiedAck
+                syncDeleteOnUnverifiedAck = draft.syncDeleteOnUnverifiedAck,
+                localSyncEnabled = draft.localSyncEnabled,
+                localSyncPort = localPort ?: CompanionConfig.DEFAULT_LOCAL_SYNC_PORT
             )
         } else {
             null

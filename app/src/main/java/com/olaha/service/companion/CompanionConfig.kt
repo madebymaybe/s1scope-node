@@ -52,7 +52,19 @@ data class CompanionConfig(
      * a malicious relay cause deletion of records the phone never stored.
      * Default false: unverified acks are retained as advisory only.
      */
-    val syncDeleteOnUnverifiedAck: Boolean = false
+    val syncDeleteOnUnverifiedAck: Boolean = false,
+
+    // --- local LAN sync server (phone connects directly to the scooter) ---
+    /**
+     * Runs the phone-facing `PhoneRelay.Connect` server on the scooter's LAN.
+     *
+     * Default false: like relay sync, enabling the pipeline must not open a
+     * network path by itself. The server also needs a configured phone id and
+     * authenticates with the shared HA API key (dev-level auth until the
+     * companion pairing work), so it is opt-in.
+     */
+    val localSyncEnabled: Boolean = false,
+    val localSyncPort: Int = DEFAULT_LOCAL_SYNC_PORT
 ) {
     /** Clamps values loaded from storage to sane bounds instead of trusting them. */
     fun sanitized(): CompanionConfig = copy(
@@ -68,7 +80,8 @@ data class CompanionConfig(
         syncPollIntervalMs = syncPollIntervalMs.coerceIn(
             MIN_SYNC_POLL_INTERVAL_MS,
             MAX_SYNC_POLL_INTERVAL_MS
-        )
+        ),
+        localSyncPort = if (localSyncPort in 1..65535) localSyncPort else DEFAULT_LOCAL_SYNC_PORT
     )
 
     /** The retention window in milliseconds, derived from [retentionDays]. */
@@ -120,6 +133,9 @@ data class CompanionConfig(
         const val DEFAULT_SYNC_POLL_INTERVAL_MS = 2_000L
         const val MIN_SYNC_POLL_INTERVAL_MS = 250L
         const val MAX_SYNC_POLL_INTERVAL_MS = 60_000L
+
+        /** LAN port of the local phone-facing sync server (next to the HA API on 8765). */
+        const val DEFAULT_LOCAL_SYNC_PORT = 50052
     }
 }
 
@@ -166,7 +182,12 @@ class CompanionConfigStore(context: Context) {
             KEY_SYNC_POLL_INTERVAL_MS,
             CompanionConfig.DEFAULT_SYNC_POLL_INTERVAL_MS
         ),
-        syncDeleteOnUnverifiedAck = prefs.getBoolean(KEY_SYNC_DELETE_UNVERIFIED, false)
+        syncDeleteOnUnverifiedAck = prefs.getBoolean(KEY_SYNC_DELETE_UNVERIFIED, false),
+        localSyncEnabled = prefs.getBoolean(KEY_LOCAL_SYNC_ENABLED, false),
+        localSyncPort = prefs.getInt(
+            KEY_LOCAL_SYNC_PORT,
+            CompanionConfig.DEFAULT_LOCAL_SYNC_PORT
+        )
     ).sanitized()
 
     fun save(config: CompanionConfig) {
@@ -188,6 +209,8 @@ class CompanionConfigStore(context: Context) {
             .putLong(KEY_SYNC_BATCH_BYTES, clean.syncBatchMaxBytes)
             .putLong(KEY_SYNC_POLL_INTERVAL_MS, clean.syncPollIntervalMs)
             .putBoolean(KEY_SYNC_DELETE_UNVERIFIED, clean.syncDeleteOnUnverifiedAck)
+            .putBoolean(KEY_LOCAL_SYNC_ENABLED, clean.localSyncEnabled)
+            .putInt(KEY_LOCAL_SYNC_PORT, clean.localSyncPort)
             .apply()
     }
 
@@ -227,5 +250,7 @@ class CompanionConfigStore(context: Context) {
         private const val KEY_SYNC_BATCH_BYTES = "sync_batch_max_bytes"
         private const val KEY_SYNC_POLL_INTERVAL_MS = "sync_poll_interval_ms"
         private const val KEY_SYNC_DELETE_UNVERIFIED = "sync_delete_on_unverified_ack"
+        private const val KEY_LOCAL_SYNC_ENABLED = "local_sync_enabled"
+        private const val KEY_LOCAL_SYNC_PORT = "local_sync_port"
     }
 }

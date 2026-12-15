@@ -59,7 +59,9 @@ data class SyncStatus(
     val lastUploadWallClockMillis: Long? = null,
     /** Wall-clock time of the last accepted phone ack (durable across restarts). */
     val lastAckWallClockMillis: Long? = null,
-    val pendingBatchBytes: Int = 0
+    val pendingBatchBytes: Int = 0,
+    /** True while relay uploads wait for a phone connected to the local server. */
+    val pausedForLocalPhone: Boolean = false
 )
 
 /**
@@ -122,6 +124,12 @@ class CompanionSyncClient(
     private val config: () -> CompanionConfig,
     private val ackVerifier: AckVerifier = AckVerifier.Unverifiable,
     private val backoff: Backoff = Backoff(),
+    /**
+     * Shared with the local LAN server: while a phone is connected there, this
+     * client pauses uploads for it (the stream stays open and command handling
+     * keeps running) and resumes when it disconnects.
+     */
+    private val deliveryPolicy: DeliveryPolicy = DeliveryPolicy(),
     private val sleeper: suspend (Long) -> Unit = { delay(it) },
     private val randomBytes: (Int) -> ByteArray = { size ->
         ByteArray(size).also { java.security.SecureRandom().nextBytes(it) }
@@ -228,7 +236,8 @@ class CompanionSyncClient(
                     running = false,
                     connected = false,
                     phase = SyncPhase.STOPPED,
-                    nextRetryInMs = null
+                    nextRetryInMs = null,
+                    pausedForLocalPhone = false
                 )
             }
         }
@@ -299,6 +308,14 @@ class CompanionSyncClient(
         cfg: CompanionConfig
     ) {
         while (currentCoroutineContext().isActive) {
+            // Delivery policy: a phone connected to the local server is served
+            // there, so the relay path pauses for it. The stream is not torn
+            // down: receipts and forwarded acks keep flowing while we wait.
+            if (!deliveryPolicy.relayUploadAllowed()) {
+                updateStatus { it.copy(pausedForLocalPhone = true) }
+                deliveryPolicy.awaitRelayUploadAllowed()
+                updateStatus { it.copy(pausedForLocalPhone = false) }
+            }
             val batch = planner.next(cfg.syncBatchMaxRecords, cfg.syncBatchMaxBytes)
             if (batch == null) {
                 delay(cfg.syncPollIntervalMs)

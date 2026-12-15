@@ -70,6 +70,9 @@ class MainActivity : Activity() {
     private lateinit var phoneIdError: TextView
     private lateinit var syncWarning: TextView
     private lateinit var deleteUnverifiedCheck: CheckBox
+    private lateinit var localSyncEnabledCheck: CheckBox
+    private lateinit var localSyncPortInput: EditText
+    private lateinit var localSyncPortError: TextView
 
     private val statusTick = object : Runnable {
         override fun run() {
@@ -222,6 +225,7 @@ class MainActivity : Activity() {
         val sampler = TelemetryService.currentCompanionStatus()
         val queue = TelemetryService.currentQueueStatus()
         val sync = TelemetryService.currentSyncStatus()
+        val localSync = TelemetryService.currentLocalSyncStatus()
         val config = companionConfig
         statusText.text = buildString {
             append("Pipeline: ").append(if (config.enabled) "enabled" else "disabled")
@@ -265,7 +269,21 @@ class MainActivity : Activity() {
                 appendLine("  retained unverified acks: ${sync.retainedUnverifiedAcks}    deleted on unverified: ${sync.deletedOnUnverifiedAcks}")
                 appendLine("  consecutive failures: ${sync.consecutiveFailures}    retry in: ${sync.nextRetryInMs?.let { "${it} ms" } ?: "-"}")
                 appendLine("  pending batch: ${sync.pendingBatchBytes} bytes")
+                appendLine("  paused for local phone: ${yesNo(sync.pausedForLocalPhone)}")
                 appendLine("  last error: ${sync.lastError ?: "none"}")
+            }
+            appendLine()
+            appendLine("Local sync (LAN)")
+            if (localSync == null) {
+                appendLine("  not running")
+            } else {
+                appendLine("  listening: ${yesNo(localSync.listening)}    port: ${localSync.port}")
+                appendLine("  connected phones: ${localSync.connectedPhones}")
+                appendLine("  batches served: ${localSync.batchesServed}    records served: ${localSync.recordsServed}")
+                appendLine("  last served sequence: ${localSync.lastServedSequence ?: "-"}")
+                appendLine("  last local ack: seq ${localSync.lastAckSequence ?: "-"} at ${formatTime(localSync.lastAckWallClockMillis)}")
+                appendLine("  verified acks: ${localSync.verifiedAcks}    retained unverified: ${localSync.retainedUnverifiedAcks}    deleted on unverified: ${localSync.deletedOnUnverifiedAcks}")
+                appendLine("  last error: ${localSync.lastError ?: "none"}")
             }
         }
     }
@@ -342,6 +360,24 @@ class MainActivity : Activity() {
             "Only for development. A malicious relay could then delete records the phone " +
                 "never stored (violates ADR-0004). Leave this off unless you know why you need it."
         ))
+
+        group.addView(subTitle("Local sync (phone on the same LAN)"))
+        localSyncEnabledCheck = addCheck(
+            group,
+            "Enable the local sync server (phone connects directly to the scooter)",
+            companionConfig.localSyncEnabled
+        )
+        addInput(
+            group,
+            "Local sync port",
+            companionConfig.localSyncPort.toString(),
+            InputType.TYPE_CLASS_NUMBER
+        ).let { localSyncPortInput = it.first; localSyncPortError = it.second }
+        group.addView(bodyText(
+            "The phone must be on the scooter's network. Auth v1 is the Home Assistant API " +
+                "key sent as x-api-key metadata (dev-level until companion pairing exists). " +
+                "The connection is plaintext; TLS is not implemented yet."
+        ))
         syncWarning = addErrorView(group)
 
         group.addView(Button(this).apply {
@@ -364,6 +400,7 @@ class MainActivity : Activity() {
         bindMessage(retentionDaysError, validation.errors[CompanionSettingsField.RETENTION])
         bindMessage(relayHostError, validation.errors[CompanionSettingsField.RELAY_HOST])
         bindMessage(relayPortError, validation.errors[CompanionSettingsField.RELAY_PORT])
+        bindMessage(localSyncPortError, validation.errors[CompanionSettingsField.LOCAL_SYNC_PORT])
         bindMessage(
             phoneIdError,
             validation.errors[CompanionSettingsField.PHONE_ID],
@@ -408,7 +445,9 @@ class MainActivity : Activity() {
         relayPort = relayPortInput.text.toString(),
         relayTls = relayTlsCheck.isChecked,
         phoneIdHex = phoneIdInput.text.toString(),
-        syncDeleteOnUnverifiedAck = deleteUnverifiedCheck.isChecked
+        syncDeleteOnUnverifiedAck = deleteUnverifiedCheck.isChecked,
+        localSyncEnabled = localSyncEnabledCheck.isChecked,
+        localSyncPort = localSyncPortInput.text.toString()
     )
 
     // --- small view helpers ---------------------------------------------

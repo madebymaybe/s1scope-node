@@ -62,6 +62,9 @@ dependencies {
     implementation("com.google.protobuf:protobuf-javalite:4.36.2")
     implementation("com.google.protobuf:protobuf-kotlin-lite:4.36.2")
     implementation("io.grpc:grpc-okhttp:1.85.1")
+    // Server transport for the local LAN sync server (shaded to avoid Netty
+    // version clashes with grpc-okhttp's dependencies).
+    implementation("io.grpc:grpc-netty-shaded:1.85.1")
     implementation("io.grpc:grpc-protobuf-lite:1.85.1")
     implementation("io.grpc:grpc-stub:1.85.1")
     implementation("io.grpc:grpc-kotlin-stub:1.5.0")

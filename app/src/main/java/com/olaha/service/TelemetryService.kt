@@ -16,7 +16,11 @@ import com.olaha.service.companion.CompanionConfigStore
 import com.olaha.service.companion.CompanionEncoding
 import com.olaha.service.companion.CompanionSampler
 import com.olaha.service.companion.CompanionSyncClient
+import com.olaha.service.companion.DeliveryPolicy
 import com.olaha.service.companion.GrpcRelayTransport
+import com.olaha.service.companion.LocalPhoneRelayService
+import com.olaha.service.companion.LocalSyncServer
+import com.olaha.service.companion.LocalSyncStatus
 import com.olaha.service.companion.QueueRecordSource
 import com.olaha.service.companion.QueueStatus
 import com.olaha.service.companion.RecordQueue
@@ -56,6 +60,7 @@ class TelemetryService : Service() {
     @Volatile private var companionSampler: CompanionSampler? = null
     @Volatile private var companionSync: CompanionSyncClient? = null
     @Volatile private var companionTransport: RelayTransport? = null
+    @Volatile private var companionLocalSync: LocalSyncServer? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -149,7 +154,11 @@ class TelemetryService : Service() {
             // on `enabled`, never on sync/relay/phone state. Sync is an optional
             // drain of the same queue and starts (or not) independently.
             sampler.start(scope)
-            startRelaySync(config, store, queue)
+            // One policy shared by both delivery paths for this phone: while
+            // the local server has a phone connected, relay uploads pause.
+            val deliveryPolicy = DeliveryPolicy()
+            startRelaySync(config, store, queue, deliveryPolicy)
+            startLocalSync(config, store, queue, deliveryPolicy)
             if (companionShutdown) {
                 // onDestroy ran while this restart was in flight: undo it.
                 stopCompanionJobs()
@@ -171,6 +180,7 @@ class TelemetryService : Service() {
         val queue: RecordQueue?
         val sync: CompanionSyncClient?
         val transport: RelayTransport?
+        val localSync: LocalSyncServer?
         synchronized(companionLock) {
             sampler = companionSampler
             companionSampler = null
@@ -180,9 +190,12 @@ class TelemetryService : Service() {
             companionSync = null
             transport = companionTransport
             companionTransport = null
+            localSync = companionLocalSync
+            companionLocalSync = null
         }
         sync?.stop()
         transport?.close()
+        localSync?.stop()
         sampler?.stop()
         queue?.close()
     }
@@ -195,7 +208,8 @@ class TelemetryService : Service() {
     private fun startRelaySync(
         config: CompanionConfig,
         store: CompanionConfigStore,
-        queue: RecordQueue
+        queue: RecordQueue,
+        deliveryPolicy: DeliveryPolicy
     ) {
         if (!config.syncEnabled) return
         val phoneId = config.phoneIdBytes()
@@ -214,7 +228,8 @@ class TelemetryService : Service() {
             ),
             transport = transport,
             scooterId = scooterId,
-            config = { config }
+            config = { config },
+            deliveryPolicy = deliveryPolicy
         )
         synchronized(companionLock) {
             if (companionShutdown) {
@@ -229,6 +244,55 @@ class TelemetryService : Service() {
         }
     }
 
+    /**
+     * Starts the LAN phone-facing sync server next to the sampler. It is a
+     * separate listener on its own port; it never touches the Home Assistant
+     * HTTP API (it only uses the same API key as the v1 credential). Disabled
+     * unless `localSyncEnabled` and a phone id are configured.
+     */
+    private fun startLocalSync(
+        config: CompanionConfig,
+        store: CompanionConfigStore,
+        queue: RecordQueue,
+        deliveryPolicy: DeliveryPolicy
+    ) {
+        if (!config.localSyncEnabled) return
+        val phoneId = config.phoneIdBytes()
+        if (phoneId == null) {
+            Log.w(TAG, "local sync enabled but phone_id is not configured")
+            return
+        }
+        val scooterId = store.scooterId()
+        val service = LocalPhoneRelayService(
+            records = QueueRecordSource(queue),
+            // Its own upload state: the local and relay paths are separate
+            // writers, and they converge through the queue's monotonic ack
+            // watermark instead of racing one shared pending batch.
+            state = SyncStateStore(
+                java.io.File(filesDir, "companion/local-sync"),
+                scooterId.toHex(),
+                CompanionEncoding.toHex(phoneId)
+            ),
+            scooterId = scooterId,
+            config = { config },
+            deliveryPolicy = deliveryPolicy
+        )
+        val server = LocalSyncServer(
+            service = service,
+            apiKey = { apiKey(this) },
+            port = { config.localSyncPort }
+        )
+        synchronized(companionLock) {
+            if (companionShutdown) return
+            companionLocalSync = server
+        }
+        if (server.start()) {
+            Log.i(TAG, "local sync server listening on port ${config.localSyncPort}")
+        } else {
+            Log.w(TAG, "local sync server failed to start on port ${config.localSyncPort}")
+        }
+    }
+
     /** Companion sampler status, or null when the pipeline is disabled. */
     fun companionStatus(): CompanionSampler.Status? = companionSampler?.status()
 
@@ -237,6 +301,9 @@ class TelemetryService : Service() {
 
     /** Relay sync status, or null when sync is not running. */
     fun companionSyncStatus(): SyncStatus? = companionSync?.status()
+
+    /** Local LAN sync server status, or null when it is not running. */
+    fun companionLocalSyncStatus(): LocalSyncStatus? = companionLocalSync?.status()
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_RESTART_COMPANION) {
@@ -532,6 +599,8 @@ class TelemetryService : Service() {
         fun currentQueueStatus(): QueueStatus? = current?.companionQueueStatus()
 
         fun currentSyncStatus(): SyncStatus? = current?.companionSyncStatus()
+
+        fun currentLocalSyncStatus(): LocalSyncStatus? = current?.companionLocalSyncStatus()
         private const val PREFS = "ola_telemetry"
         private const val KEY = "api_key"
         private const val KEY_DISPLAY_SOC = "display_soc_percent"

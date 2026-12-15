@@ -255,6 +255,49 @@ class CompanionSettingsValidatorTest {
     }
 
     @Test
+    fun localSyncRequiresPhoneId() {
+        assertError(
+            CompanionSettingsField.PHONE_ID,
+            validDraft().copy(syncEnabled = false, localSyncEnabled = true, phoneIdHex = "")
+        )
+    }
+
+    @Test
+    fun localSyncPortIsValidated() {
+        assertError(
+            CompanionSettingsField.LOCAL_SYNC_PORT,
+            validDraft().copy(localSyncEnabled = true, localSyncPort = "0")
+        )
+        assertError(
+            CompanionSettingsField.LOCAL_SYNC_PORT,
+            validDraft().copy(localSyncEnabled = true, localSyncPort = "70000")
+        )
+        assertError(
+            CompanionSettingsField.LOCAL_SYNC_PORT,
+            validDraft().copy(localSyncEnabled = true, localSyncPort = "abc")
+        )
+        assertError(
+            CompanionSettingsField.LOCAL_SYNC_PORT,
+            validDraft().copy(localSyncEnabled = true, localSyncPort = "")
+        )
+    }
+
+    @Test
+    fun localSyncIsOffByDefaultAndPersistsWhenEnabled() {
+        val off = CompanionSettingsValidator.validate(validDraft())
+        assertTrue(off.isValid)
+        assertFalse(off.config!!.localSyncEnabled)
+        assertEquals(CompanionConfig.DEFAULT_LOCAL_SYNC_PORT, off.config!!.localSyncPort)
+
+        val on = CompanionSettingsValidator.validate(
+            validDraft().copy(localSyncEnabled = true, localSyncPort = "51000")
+        )
+        assertTrue(on.errors.toString(), on.isValid)
+        assertTrue(on.config!!.localSyncEnabled)
+        assertEquals(51_000, on.config!!.localSyncPort)
+    }
+
+    @Test
     fun invalidDraftHasNoConfig() {
         val result = CompanionSettingsValidator.validate(validDraft().copy(sampleIntervalMs = "0"))
         assertFalse(result.isValid)
