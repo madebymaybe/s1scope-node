@@ -45,6 +45,15 @@ data class TelemetrySnapshot(
     val cellVoltageDeltaMv: Double?,
     val cellVoltageMinV: Double?,
     val cellVoltageMaxV: Double?,
+    // Read-only GPS fix, exactly as the platform reported it.
+    val latitude: Double?,
+    val longitude: Double?,
+    val locationAccuracyM: Double?,
+    val locationAltitudeM: Double?,
+    val locationSpeedKmh: Double?,
+    val locationBearingDeg: Double?,
+    val locationFixAgeSeconds: Double?,
+    val locationProvider: String?,
     val framesPerSecond: Int
 ) {
     companion object {
@@ -80,6 +89,14 @@ data class TelemetrySnapshot(
             cellVoltageDeltaMv = null,
             cellVoltageMinV = null,
             cellVoltageMaxV = null,
+            latitude = null,
+            longitude = null,
+            locationAccuracyM = null,
+            locationAltitudeM = null,
+            locationSpeedKmh = null,
+            locationBearingDeg = null,
+            locationFixAgeSeconds = null,
+            locationProvider = null,
             framesPerSecond = 0
         )
     }
@@ -147,6 +164,14 @@ class SnapshotStateStore(
             cellVoltageDeltaMv = state.cellVoltageDeltaMv,
             cellVoltageMinV = state.cellVoltageMinV,
             cellVoltageMaxV = state.cellVoltageMaxV,
+            latitude = state.latitude,
+            longitude = state.longitude,
+            locationAccuracyM = state.locationAccuracyM,
+            locationAltitudeM = state.locationAltitudeM,
+            locationSpeedKmh = state.locationSpeedKmh,
+            locationBearingDeg = state.locationBearingDeg,
+            locationFixAgeSeconds = state.locationFixAgeSeconds,
+            locationProvider = state.locationProvider,
             framesPerSecond = state.framesPerSecond
         )
     }

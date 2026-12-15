@@ -124,6 +124,11 @@ Field registry (ids are permanent; new signals get new ids):
 | 28 | `cell_voltage_min_v` (V) | F64 |
 | 29 | `cell_voltage_max_v` (V) | F64 |
 | 30 | `charging_voltage_v` (V) | F64 |
+| 31 | `latitude_deg` (decimal degrees, WGS-84) | F64 |
+| 32 | `longitude_deg` (decimal degrees, WGS-84) | F64 |
+| 33 | `location_accuracy_m` (m, horizontal radius) | F64 |
+| 34 | `location_altitude_m` (m) | F64 |
+| 35 | `location_bearing_deg` (degrees clockwise from north) | F64 |
 
 Ids are permanent: a signal keeps its id and its unit forever. Ids 9 and 19
 already carried battery current and pack temperature in v1, so v2 did **not**
@@ -131,6 +136,16 @@ duplicate them under new numbers; `charging_current_a` and the cell/charger
 voltages were the genuinely missing health signals. The head unit stores SI
 values (`StateStore` normalizes CAN frames to A, V and C), so the sampler does
 no scaling - the recorded number is the same one `/api/v1/state` exposes.
+
+The location ids (31-35) come from the head unit's Android `LocationManager`
+(`gps` provider), captured read-only by `LocationSampler`. Values are recorded
+exactly as the platform reports them: the platform applies its own constant
+coordinate offset, and the node deliberately does not try to "correct" it.
+Location speed is not a separate id - the sampler reuses `speed_kmh` (id 3),
+preferring the CAN speed and falling back to the GPS speed when the vehicle
+has not reported one. Fix age and provider are exposed in `/api/v1/state`
+only; they change too often (age) or carry no ride value (provider) to be
+worth a permanent record id.
 
 `enum` registries:
 
@@ -143,7 +158,9 @@ no scaling - the recorded number is the same one `/api/v1/state` exposes.
 
 - The version byte is per record, not per file or batch. A queue can hold a mix
   of v1 and v2 records; each frame is decoded independently.
-- v1 and v2 share the body and payload layout. v2 only adds field ids 27-30.
+- v1 and v2 share the body and payload layout. v2 only adds field ids 27-35
+  (charging/cell health, then location). Adding ids is not a wire change, so
+  there is no v3: the body layout is untouched and the encoder still writes v2.
 - The decoder accepts `1..2` and rejects `0` and `3+` with
   `UnsupportedRecordVersionException`. Rejection is per record: the queue stops
   at an unreadable frame instead of misreading it.

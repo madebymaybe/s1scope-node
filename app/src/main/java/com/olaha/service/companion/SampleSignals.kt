@@ -52,7 +52,11 @@ object SampleSignals {
         snapshot.batteryHealthPercent?.let {
             fields[SampleFieldId.BATTERY_HEALTH_PERCENT] = FieldValue.F64(it)
         }
-        snapshot.speedKmh?.let { fields[SampleFieldId.SPEED_KMH] = FieldValue.F64(it) }
+        // Prefer the CAN speed; fall back to the GPS speed only when the
+        // vehicle has not reported one (they are the same unit, km/h).
+        (snapshot.speedKmh ?: snapshot.locationSpeedKmh)?.let {
+            fields[SampleFieldId.SPEED_KMH] = FieldValue.F64(it)
+        }
         snapshot.odometerKm?.let { fields[SampleFieldId.ODOMETER_KM] = FieldValue.F64(it) }
         snapshot.rangeKm?.let { fields[SampleFieldId.RANGE_KM] = FieldValue.F64(it) }
         snapshot.rangeEcoKm?.let { fields[SampleFieldId.RANGE_ECO_KM] = FieldValue.F64(it) }
@@ -111,6 +115,19 @@ object SampleSignals {
         }
         snapshot.cellVoltageMaxV?.let {
             fields[SampleFieldId.CELL_VOLTAGE_MAX_V] = FieldValue.F64(it)
+        }
+        // GPS fix, exactly as the platform reported it (see LocationSampler).
+        // Fix age and provider have no record id: they are state-JSON only.
+        snapshot.latitude?.let { fields[SampleFieldId.LATITUDE_DEG] = FieldValue.F64(it) }
+        snapshot.longitude?.let { fields[SampleFieldId.LONGITUDE_DEG] = FieldValue.F64(it) }
+        snapshot.locationAccuracyM?.let {
+            fields[SampleFieldId.LOCATION_ACCURACY_M] = FieldValue.F64(it)
+        }
+        snapshot.locationAltitudeM?.let {
+            fields[SampleFieldId.LOCATION_ALTITUDE_M] = FieldValue.F64(it)
+        }
+        snapshot.locationBearingDeg?.let {
+            fields[SampleFieldId.LOCATION_BEARING_DEG] = FieldValue.F64(it)
         }
         fields[SampleFieldId.FRAMES_PER_SECOND] = FieldValue.I64(snapshot.framesPerSecond.toLong())
         fields[SampleFieldId.CONNECTED] = FieldValue.Bool(snapshot.connected)

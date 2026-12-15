@@ -16,14 +16,28 @@ class SampleSignalsTest {
         chargingVoltageV: Double? = null,
         packTemperatureC: Double? = null,
         cellVoltageMinV: Double? = null,
-        cellVoltageMaxV: Double? = null
+        cellVoltageMaxV: Double? = null,
+        speedKmh: Double? = null,
+        latitude: Double? = null,
+        longitude: Double? = null,
+        locationAccuracyM: Double? = null,
+        locationAltitudeM: Double? = null,
+        locationSpeedKmh: Double? = null,
+        locationBearingDeg: Double? = null
     ): TelemetrySnapshot = TelemetrySnapshot.EMPTY.copy(
         batteryCurrent = batteryCurrent,
         chargingCurrentA = chargingCurrentA,
         chargingVoltageV = chargingVoltageV,
         packTemperatureC = packTemperatureC,
         cellVoltageMinV = cellVoltageMinV,
-        cellVoltageMaxV = cellVoltageMaxV
+        cellVoltageMaxV = cellVoltageMaxV,
+        speedKmh = speedKmh,
+        latitude = latitude,
+        longitude = longitude,
+        locationAccuracyM = locationAccuracyM,
+        locationAltitudeM = locationAltitudeM,
+        locationSpeedKmh = locationSpeedKmh,
+        locationBearingDeg = locationBearingDeg
     )
 
     @Test
@@ -56,6 +70,46 @@ class SampleSignalsTest {
         // Always-present liveness fields are still emitted.
         assertTrue(fields.containsKey(SampleFieldId.FRAMES_PER_SECOND))
         assertTrue(fields.containsKey(SampleFieldId.CONNECTED))
+    }
+
+    @Test
+    fun mapsLocationFieldsWhenPresent() {
+        val fields = SampleSignals.fields(
+            snapshot(
+                latitude = 16.991393,
+                longitude = 73.308865,
+                locationAccuracyM = 10.0,
+                locationAltitudeM = 612.5,
+                locationBearingDeg = 123.25
+            )
+        )
+        assertEquals(FieldValue.F64(16.991393), fields[SampleFieldId.LATITUDE_DEG])
+        assertEquals(FieldValue.F64(73.308865), fields[SampleFieldId.LONGITUDE_DEG])
+        assertEquals(FieldValue.F64(10.0), fields[SampleFieldId.LOCATION_ACCURACY_M])
+        assertEquals(FieldValue.F64(612.5), fields[SampleFieldId.LOCATION_ALTITUDE_M])
+        assertEquals(FieldValue.F64(123.25), fields[SampleFieldId.LOCATION_BEARING_DEG])
+    }
+
+    @Test
+    fun omitsLocationFieldsWhenNull() {
+        val fields = SampleSignals.fields(TelemetrySnapshot.EMPTY)
+        assertFalse(fields.containsKey(SampleFieldId.LATITUDE_DEG))
+        assertFalse(fields.containsKey(SampleFieldId.LONGITUDE_DEG))
+        assertFalse(fields.containsKey(SampleFieldId.LOCATION_ACCURACY_M))
+        assertFalse(fields.containsKey(SampleFieldId.LOCATION_ALTITUDE_M))
+        assertFalse(fields.containsKey(SampleFieldId.LOCATION_BEARING_DEG))
+    }
+
+    @Test
+    fun canSpeedWinsAndGpsSpeedIsOnlyAFallback() {
+        val can = SampleSignals.fields(snapshot(speedKmh = 42.0, locationSpeedKmh = 18.0))
+        assertEquals(FieldValue.F64(42.0), can[SampleFieldId.SPEED_KMH])
+
+        val gpsOnly = SampleSignals.fields(snapshot(locationSpeedKmh = 18.0))
+        assertEquals(FieldValue.F64(18.0), gpsOnly[SampleFieldId.SPEED_KMH])
+
+        val neither = SampleSignals.fields(TelemetrySnapshot.EMPTY)
+        assertFalse(neither.containsKey(SampleFieldId.SPEED_KMH))
     }
 
     @Test

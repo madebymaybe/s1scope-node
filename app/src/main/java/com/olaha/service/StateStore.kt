@@ -59,6 +59,16 @@ class StateStore {
     @Volatile var frontBrakePressed: Boolean? = null
     @Volatile var rearBrakePressed: Boolean? = null
     @Volatile var vehicleState: String? = null
+    // Read-only GPS fix (see LocationSampler). Values are exactly what the
+    // platform reports; the platform's coordinate offset is not "corrected".
+    @Volatile var latitude: Double? = null
+    @Volatile var longitude: Double? = null
+    @Volatile var locationAccuracyM: Double? = null
+    @Volatile var locationAltitudeM: Double? = null
+    @Volatile var locationSpeedKmh: Double? = null
+    @Volatile var locationBearingDeg: Double? = null
+    @Volatile var locationFixAgeSeconds: Double? = null
+    @Volatile var locationProvider: String? = null
     val faults = mutableListOf<String>()
     @Volatile var updatedAt: String? = null
     val frames = AtomicLong(0)
@@ -157,6 +167,23 @@ class StateStore {
         locked = value
     }
 
+    /**
+     * Copies one GPS fix into the published state. Optional values the
+     * platform did not report (accuracy, altitude, speed, bearing) stay null.
+     * Speed is converted from the platform's m/s to km/h exactly once here.
+     */
+    @Synchronized
+    fun applyLocationFix(fix: LocationFix, fixAgeSeconds: Double?) {
+        latitude = fix.latitudeDeg
+        longitude = fix.longitudeDeg
+        locationAccuracyM = fix.accuracyM
+        locationAltitudeM = fix.altitudeM
+        locationSpeedKmh = fix.speedMps?.let { it * 3.6 }
+        locationBearingDeg = fix.bearingDeg
+        locationFixAgeSeconds = fixAgeSeconds
+        locationProvider = fix.provider
+    }
+
     @Synchronized
     fun recordSocFrame(id: Int, signals: Map<String, Double>) {
         if (id !in socFrameCounts) return
@@ -226,6 +253,14 @@ class StateStore {
         putNullable("front_brake_pressed", frontBrakePressed)
         putNullable("rear_brake_pressed", rearBrakePressed)
         putNullable("vehicle_state", vehicleState)
+        putNullable("latitude", latitude)
+        putNullable("longitude", longitude)
+        putNullable("location_accuracy_m", locationAccuracyM)
+        putNullable("location_altitude_m", locationAltitudeM)
+        putNullable("location_speed_kmh", locationSpeedKmh)
+        putNullable("location_bearing_deg", locationBearingDeg)
+        putNullable("location_fix_age_s", locationFixAgeSeconds)
+        putNullable("location_provider", locationProvider)
         put("faults", faults)
         put("frames_per_second", framesPerSecond)
         put("can_packets_total", frames.get())

@@ -1,9 +1,12 @@
 package com.olaha.service
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Typeface
+import android.location.LocationManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -96,6 +99,57 @@ class MainActivity : Activity() {
         root.addView(divider())
         root.addView(settingsSection())
         setContentView(ScrollView(this).apply { addView(root) })
+        requestLocationPermissionIfNeeded()
+    }
+
+    /**
+     * Asks for the location permission once. A denial is harmless: the
+     * location sampler simply never registers and the status line says so.
+     */
+    private fun requestLocationPermissionIfNeeded() {
+        if (ContextCompat.checkSelfPermission(
+                this, Manifest.permission.ACCESS_FINE_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        requestPermissions(
+            arrayOf(
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            ),
+            REQUEST_LOCATION_PERMISSION
+        )
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_LOCATION_PERMISSION) refreshCompanionStatus()
+    }
+
+    /** Human-readable GPS state for the status section; never throws. */
+    private fun gpsStatusLabel(): String {
+        val fine = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        val coarse = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!fine && !coarse) return "denied (grant location permission)"
+        val manager = getSystemService(LocationManager::class.java)
+            ?: return "unavailable (no LocationManager)"
+        if (!manager.allProviders.contains(LocationManager.GPS_PROVIDER)) {
+            return "unavailable (no gps provider)"
+        }
+        return if (manager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+            "available (gps)"
+        } else {
+            "unavailable (gps disabled)"
+        }
     }
 
     override fun onResume() {
@@ -233,6 +287,8 @@ class MainActivity : Activity() {
             append("    Retention: ").append(config.retentionDays).append(" days")
             appendLine()
             append("Relay: ").append(relayLabel(config))
+            appendLine()
+            append("GPS: ").append(gpsStatusLabel())
             appendLine()
             appendLine()
             appendLine("Sampler")
@@ -593,6 +649,7 @@ class MainActivity : Activity() {
     }
 
     companion object {
+        private const val REQUEST_LOCATION_PERMISSION = 1001
         private const val STATUS_REFRESH_MS = 1_000L
         private val TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.US)
         private val ERROR_COLOR = 0xFFB00020.toInt()

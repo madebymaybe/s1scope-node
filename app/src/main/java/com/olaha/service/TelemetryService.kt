@@ -51,6 +51,7 @@ class TelemetryService : Service() {
     private var api: ApiServer? = null
     private var nsd: NsdAdvertiser? = null
     private var channel: ManagedChannel? = null
+    private var locationSampler: LocationSampler? = null
     private lateinit var pairingCodes: PairingCodeManager
     private val companionLock = Any()
     /** Serializes companion start/restart so two restart requests cannot interleave. */
@@ -93,6 +94,15 @@ class TelemetryService : Service() {
         ).also { it.start() }
         scope.launch { collectCan() }
         startCompanion()
+        // Read-only GPS. It retries in the background, so a permission granted
+        // after the service started is picked up without a restart. A fix also
+        // republishes the snapshot, so location is sampled even while the
+        // scooter is parked and no CAN frames arrive.
+        locationSampler = LocationSampler(
+            source = AndroidLocationSource(this),
+            state = state,
+            onFixApplied = { snapshots.captureFrom(state) }
+        ).also { it.start(scope) }
     }
 
     /**
@@ -564,6 +574,8 @@ class TelemetryService : Service() {
     private fun positive(value: Double?): Double? = value?.let { kotlin.math.abs(it) }
 
     override fun onDestroy() {
+        locationSampler?.stop()
+        locationSampler = null
         synchronized(companionLock) { companionShutdown = true }
         stopCompanionJobs()
         nsd?.stop()
