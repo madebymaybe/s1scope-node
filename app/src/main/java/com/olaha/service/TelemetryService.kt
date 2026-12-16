@@ -33,6 +33,9 @@ import com.olaha.service.companion.RelayTransport
 import com.olaha.service.companion.SnapshotStateStore
 import com.olaha.service.companion.SyncStateStore
 import com.olaha.service.companion.SyncStatus
+import com.olaha.service.ble.BleUnlockController
+import com.olaha.service.ble.BleUnlockStatus
+import com.olaha.service.ble.BleVehicleSnapshot
 import io.grpc.ManagedChannel
 import io.grpc.okhttp.OkHttpChannelBuilder
 import kotlinx.coroutines.CoroutineScope
@@ -67,6 +70,10 @@ class TelemetryService : Service() {
     @Volatile private var companionSync: CompanionSyncClient? = null
     @Volatile private var companionTransport: RelayTransport? = null
     @Volatile private var companionLocalSync: LocalSyncServer? = null
+    /** Serializes BLE unlock start/restart so two restart requests cannot interleave. */
+    private val bleRestartMutex = Mutex()
+    @Volatile private var bleShutdown = false
+    @Volatile private var bleController: BleUnlockController? = null
     /** Last foregroundServiceType passed to startForeground (0 below API 29). */
     @Volatile private var foregroundType = 0
 
@@ -101,6 +108,7 @@ class TelemetryService : Service() {
         ).also { it.start() }
         scope.launch { collectCan() }
         startCompanion()
+        startBleUnlock()
         // Read-only GPS. It retries in the background, so a permission granted
         // after the service started is picked up without a restart. A fix also
         // republishes the snapshot, so location is sampled even while the
@@ -377,6 +385,60 @@ class TelemetryService : Service() {
     /** Local LAN sync server status, or null when it is not running. */
     fun companionLocalSyncStatus(): LocalSyncStatus? = companionLocalSync?.status()
 
+    /**
+     * Starts the experimental BLE unlock controller (log-only actuation).
+     * Fully contained like [startCompanion]: any failure is logged and
+     * telemetry continues. Independent of the companion pipeline — the
+     * controller runs whether or not companion sampling/sync is enabled. It
+     * is likewise independent of the location sampler.
+     * Bluetooth/GATT setup runs on the service's IO scope, never on the
+     * main thread that calls onCreate.
+     */
+    private fun startBleUnlock() {
+        scope.launch {
+            bleRestartMutex.withLock { startBleUnlockNow() }
+        }
+    }
+
+    private fun startBleUnlockNow() {
+        if (bleShutdown) return
+        try {
+            val controller = bleController ?: BleUnlockController(
+                context = this,
+                vehicleSnapshot = {
+                    // BleVehicleSnapshot carries exactly the UnlockGate inputs:
+                    // locked/speedKmh/vehicleState plus `canFresh`.
+                    // `connected` is not mapped separately because
+                    // telemetryFresh() already requires it (see
+                    // StateStore.refreshAvailability), and `charging` is not
+                    // an UnlockGate input in the reference slice, so it is
+                    // intentionally not consumed here.
+                    BleVehicleSnapshot(
+                        locked = state.locked,
+                        speedKmh = state.speedKmh,
+                        vehicleState = state.vehicleState,
+                        canFresh = state.telemetryFresh()
+                    )
+                }
+            ).also { bleController = it }
+            controller.start()
+        } catch (error: Exception) {
+            Log.w(TAG, "BLE unlock failed to start; telemetry continues", error)
+        }
+    }
+
+    /** Stops only BLE advertising/scanning/GATT; telemetry is untouched. */
+    private fun stopBleUnlock() {
+        try {
+            bleController?.stop()
+        } catch (error: Exception) {
+            Log.w(TAG, "BLE unlock failed to stop cleanly; telemetry continues", error)
+        }
+    }
+
+    /** BLE unlock status snapshot, or null when the controller never started. */
+    fun bleStatus(): BleUnlockStatus? = bleController?.status()
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_RESTART_COMPANION) {
             scope.launch {
@@ -387,19 +449,36 @@ class TelemetryService : Service() {
                 }
             }
         }
+        if (intent?.action == ACTION_RESTART_BLE_UNLOCK) {
+            scope.launch {
+                bleRestartMutex.withLock {
+                    Log.i(TAG, "restarting BLE unlock only")
+                    try {
+                        val controller = bleController
+                        if (controller != null) {
+                            controller.restart()
+                        } else {
+                            startBleUnlockNow()
+                        }
+                    } catch (error: Exception) {
+                        Log.w(TAG, "BLE unlock restart failed; telemetry continues", error)
+                    }
+                }
+            }
+        }
         return START_STICKY
     }
 
     private fun createChannel() {
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(
-            NotificationChannel(CHANNEL, "OlaHA Telemetry Service", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(CHANNEL, "S1Scope Node", NotificationManager.IMPORTANCE_LOW)
         )
     }
 
     private fun notification(): Notification =
         NotificationCompat.Builder(this, CHANNEL)
-            .setContentTitle("OlaHA Telemetry Service")
+            .setContentTitle("S1Scope Node")
             .setContentText("Read-only scooter telemetry API on port 8765")
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setOngoing(true)
@@ -639,6 +718,8 @@ class TelemetryService : Service() {
         locationSampler?.stop()
         locationSampler = null
         synchronized(companionLock) { companionShutdown = true }
+        bleShutdown = true
+        stopBleUnlock()
         stopCompanionJobs()
         nsd?.stop()
         api?.stop()
@@ -653,6 +734,9 @@ class TelemetryService : Service() {
     companion object {
         /** Explicit action: restart the companion child jobs, never the service. */
         const val ACTION_RESTART_COMPANION = "com.olaha.service.action.RESTART_COMPANION"
+
+        /** Explicit action: restart BLE unlock only, never the service. */
+        const val ACTION_RESTART_BLE_UNLOCK = "com.olaha.service.action.RESTART_BLE_UNLOCK"
 
         private const val TAG = "OlaTelemetry"
         private const val CHANNEL = "ola_telemetry"
@@ -675,6 +759,8 @@ class TelemetryService : Service() {
         fun currentSyncStatus(): SyncStatus? = current?.companionSyncStatus()
 
         fun currentLocalSyncStatus(): LocalSyncStatus? = current?.companionLocalSyncStatus()
+
+        fun currentBleStatus(): BleUnlockStatus? = current?.bleStatus()
         private const val PREFS = "ola_telemetry"
         private const val KEY = "api_key"
         private const val KEY_DISPLAY_SOC = "display_soc_percent"

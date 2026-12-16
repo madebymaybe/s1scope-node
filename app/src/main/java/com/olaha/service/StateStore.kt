@@ -127,6 +127,15 @@ class StateStore {
         canRegistrationStatus = value
     }
 
+    /**
+     * Whether fresh vehicle CAN frames arrived within the telemetry timeout.
+     * Used by the BLE unlock interlock, which must fail closed on stale CAN.
+     * Delegates to [refreshAvailability] so the 15 s timeout stays defined
+     * in exactly one place.
+     */
+    @Synchronized
+    fun telemetryFresh(): Boolean = refreshAvailability()
+
     @Synchronized
     private fun refreshAvailability(): Boolean {
         val age = if (lastVehicleFrameNanos == 0L) Long.MAX_VALUE

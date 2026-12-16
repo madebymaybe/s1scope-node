@@ -17,12 +17,23 @@
         and is still required on newer releases.
     -->
     <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+    <!-- BLE unlock (experimental, log-only). Legacy permissions are capped at
+         API 30 where Android 12 replaced them; the *_SCAN/_ADVERTISE/_CONNECT
+         permissions are ignored on older releases, so this stays installable
+         on minSdk 29. ACCESS_FINE_LOCATION (declared above for GPS) is also
+         the pre-API31 BLE scan permission. -->
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
     <!-- The head unit has GPS, but the app must still run on a device without it. -->
     <uses-feature android:name="android.hardware.location.gps" android:required="false" />
 
     <application
         android:theme="@style/AppTheme"
-        android:label="OlaHA Telemetry Service"
+        android:label="S1Scope Node"
         android:allowBackup="false">
         <activity
             android:name="com.olaha.service.MainActivity"

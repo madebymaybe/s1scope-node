@@ -32,6 +32,12 @@ import com.olaha.service.companion.CompanionConfigStore
 import com.olaha.service.companion.CompanionSettingsDraft
 import com.olaha.service.companion.CompanionSettingsField
 import com.olaha.service.companion.CompanionSettingsValidator
+import com.olaha.service.ble.BleConfig
+import com.olaha.service.ble.BleConfigStore
+import com.olaha.service.ble.BleSecrets
+import com.olaha.service.ble.BleSettingsDraft
+import com.olaha.service.ble.BleSettingsField
+import com.olaha.service.ble.BleSettingsValidator
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.time.Instant
@@ -43,6 +49,10 @@ import kotlin.math.roundToInt
 class MainActivity : Activity() {
     private val statusHandler = Handler(Looper.getMainLooper())
     private lateinit var companionConfig: CompanionConfig
+    private lateinit var bleConfig: BleConfig
+
+    /** Secret shown/generated in the form; persisted only on Apply. */
+    private var pendingBleSecretHex: String = ""
 
     private lateinit var statusText: TextView
     private lateinit var locationHint: TextView
@@ -85,10 +95,20 @@ class MainActivity : Activity() {
     private lateinit var localSyncPortInput: EditText
     private lateinit var localSyncPortError: TextView
 
+    private lateinit var bleConnectionCheck: CheckBox
+    private lateinit var bleProximityCheck: CheckBox
+    private lateinit var bleSecretValue: TextView
+    private lateinit var bleSecretError: TextView
+    private lateinit var bleRssiInput: EditText
+    private lateinit var bleRssiError: TextView
+    private lateinit var bleApplyResult: TextView
+    private lateinit var bleStatusText: TextView
+
     private val statusTick = object : Runnable {
         override fun run() {
             refreshCompanionStatus()
             refreshPairing()
+            refreshBleStatus()
             statusHandler.postDelayed(this, STATUS_REFRESH_MS)
         }
     }
@@ -97,6 +117,8 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         ContextCompat.startForegroundService(this, Intent(this, TelemetryService::class.java))
         companionConfig = CompanionConfigStore(this).load()
+        bleConfig = BleConfigStore(this).load()
+        pendingBleSecretHex = bleConfig.bleSecretHex
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(24, 24, 24, 24)
@@ -106,6 +128,8 @@ class MainActivity : Activity() {
         root.addView(statusSection())
         root.addView(divider())
         root.addView(settingsSection())
+        root.addView(divider())
+        root.addView(bleUnlockSection())
         setContentView(ScrollView(this).apply { addView(root) })
         requestLocationPermissionIfNeeded()
     }
@@ -165,6 +189,7 @@ class MainActivity : Activity() {
             // Foreground was just decided: continue with the background step.
             REQUEST_LOCATION_PERMISSION -> requestBackgroundLocationStep()
             REQUEST_BACKGROUND_LOCATION -> refreshLocationPermissionUi()
+            REQUEST_BLE_PERMISSIONS -> refreshBleStatus()
         }
         refreshCompanionStatus()
     }
@@ -262,10 +287,14 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         companionConfig = CompanionConfigStore(this).load()
+        // Reload the stored BLE config for status display, but keep any
+        // unsaved form edits (toggles, RSSI, generated secret) untouched.
+        bleConfig = BleConfigStore(this).load()
         // Re-resolve the LAN address when returning to the screen.
         pairingHost = null
         refreshPairing()
         refreshCompanionStatus()
+        refreshBleStatus()
         statusHandler.postDelayed(statusTick, STATUS_REFRESH_MS)
     }
 
@@ -324,7 +353,7 @@ class MainActivity : Activity() {
         if (pairingCode == null) {
             pairingText.setTextColor(ERROR_COLOR)
             pairingText.text = buildString {
-                appendLine("OlaHA Telemetry Service")
+                appendLine("S1Scope Node")
                 appendLine("Version ${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})")
                 appendLine()
                 appendLine("PAIRING UNAVAILABLE: the pairing state could not be persisted.")
@@ -337,7 +366,7 @@ class MainActivity : Activity() {
         }
         pairingText.setTextColor(pairingTextColor)
         pairingText.text = buildString {
-            appendLine("OlaHA Telemetry Service")
+            appendLine("S1Scope Node")
             appendLine("Version ${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})")
             appendLine()
             appendLine("Service status: running")
@@ -647,6 +676,227 @@ class MainActivity : Activity() {
         localSyncPort = localSyncPortInput.text.toString()
     )
 
+    // --- BLE unlock (experimental, log-only) ------------------------------
+
+    private fun bleUnlockSection(): LinearLayout {
+        val group = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        group.addView(sectionTitle("BLE unlock (experimental — log only)"))
+        group.addView(bodyText(
+            "Requests are authenticated and logged, but the vehicle will NOT unlock yet " +
+                "because CAN actuation is not wired (log-only phase). This proves the " +
+                "phone-to-scooter authentication and safety interlocks without moving the vehicle."
+        ))
+        group.addView(bodyText(
+            "Two independent options, mirroring the OEM app: connection unlock (the phone " +
+                "connects, authenticates, then requests unlock) and proximity unlock (the " +
+                "scooter detects an authenticated phone advertisement nearby). Both are off " +
+                "by default and live in their own preferences, separate from the settings above."
+        ))
+
+        bleConnectionCheck = addCheck(
+            group,
+            "Connection unlock (phone connects and requests unlock)",
+            bleConfig.connectionUnlockEnabled
+        )
+        bleProximityCheck = addCheck(
+            group,
+            "Proximity unlock (scooter detects the phone nearby)",
+            bleConfig.proximityUnlockEnabled
+        )
+
+        group.addView(TextView(this).apply {
+            text = "BLE secret (32 bytes, hex)"
+            textSize = 13f
+            setPadding(0, 12, 0, 4)
+        })
+        bleSecretValue = TextView(this).apply {
+            text = bleSecretDisplay()
+            textSize = 14f
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+        }
+        group.addView(bleSecretValue)
+        bleSecretError = addErrorView(group)
+        group.addView(Button(this).apply {
+            text = "Generate new BLE secret"
+            setOnClickListener {
+                pendingBleSecretHex = BleSecrets.generateHex()
+                bleSecretValue.text = bleSecretDisplay()
+                bindMessage(bleSecretError, null)
+            }
+        })
+        group.addView(Button(this).apply {
+            text = "Clear BLE secret"
+            setOnClickListener {
+                pendingBleSecretHex = ""
+                bleSecretValue.text = bleSecretDisplay()
+                bindMessage(bleSecretError, null)
+            }
+        })
+        group.addView(bodyText(
+            "Warning: rotating the secret (generating or clearing it) invalidates this " +
+                "scooter for the phone until the phone is updated with the same secret. " +
+                "Press Apply to save the secret and restart BLE unlock."
+        ))
+
+        addInput(
+            group,
+            "Proximity RSSI threshold (dBm)",
+            bleConfig.proximityRssiThresholdDbm.toString(),
+            InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_SIGNED
+        ).let { bleRssiInput = it.first; bleRssiError = it.second }
+
+        group.addView(Button(this).apply {
+            text = "Save / Apply BLE unlock settings"
+            setOnClickListener { applyBleSettings() }
+        })
+        bleApplyResult = TextView(this).apply {
+            textSize = 13f
+            setPadding(0, 8, 0, 0)
+        }
+        group.addView(bleApplyResult)
+
+        group.addView(subTitle("BLE live status"))
+        bleStatusText = TextView(this).apply {
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+            setBackgroundColor(0xFFF2F2F2.toInt())
+            setPadding(16, 16, 16, 16)
+            text = "Waiting for the telemetry service..."
+        }
+        group.addView(bleStatusText)
+        return group
+    }
+
+    private fun bleSecretDisplay(): String =
+        pendingBleSecretHex.ifBlank { "not provisioned" }
+
+    private fun applyBleSettings() {
+        val validation = BleSettingsValidator.validate(currentBleDraft(), bleConfig)
+        bindMessage(
+            bleSecretError,
+            validation.errors[BleSettingsField.SECRET]
+                ?: validation.errors[BleSettingsField.CONNECTION_UNLOCK]
+                ?: validation.errors[BleSettingsField.PROXIMITY_UNLOCK],
+            validation.warnings[BleSettingsField.SECRET]
+        )
+        bindMessage(
+            bleRssiError,
+            validation.errors[BleSettingsField.PROXIMITY_RSSI_THRESHOLD]
+        )
+
+        val config = validation.config
+        if (config == null) {
+            bleApplyResult.setTextColor(ERROR_COLOR)
+            bleApplyResult.text =
+                "Not saved: fix the highlighted fields. Enabling BLE unlock requires " +
+                    "a provisioned BLE secret."
+            return
+        }
+        BleConfigStore(this).save(config)
+        bleConfig = config
+        pendingBleSecretHex = config.bleSecretHex
+        bleSecretValue.text = bleSecretDisplay()
+        val permissionsRequested = requestBlePermissionsIfNeeded(config)
+        // Restarts only BLE unlock; HA telemetry and the companion pipeline keep running.
+        startService(
+            Intent(this, TelemetryService::class.java)
+                .setAction(TelemetryService.ACTION_RESTART_BLE_UNLOCK)
+        )
+        bleApplyResult.setTextColor(SUCCESS_COLOR)
+        bleApplyResult.text = buildString {
+            append("Saved. BLE unlock restarting (log-only; the vehicle will not unlock yet).")
+            if (permissionsRequested) {
+                append(" Bluetooth permissions requested — grant them for scanning/advertising.")
+            }
+        }
+        refreshBleStatus()
+    }
+
+    private fun currentBleDraft(): BleSettingsDraft = BleSettingsDraft(
+        connectionUnlockEnabled = bleConnectionCheck.isChecked,
+        proximityUnlockEnabled = bleProximityCheck.isChecked,
+        proximityRssiThresholdDbm = bleRssiInput.text.toString(),
+        bleSecretHex = pendingBleSecretHex
+    )
+
+    /**
+     * Requests whatever BLE runtime permissions enabling requires and the
+     * user has not granted yet (ACCESS_FINE_LOCATION before API 31;
+     * BLUETOOTH_SCAN/ADVERTISE/CONNECT from API 31). Denial is safe: the
+     * controller guards every use and records the failure in its status.
+     * Returns true when a permission request was issued.
+     */
+    private fun requestBlePermissionsIfNeeded(config: BleConfig): Boolean {
+        if (!config.connectionUnlockEnabled && !config.proximityUnlockEnabled) return false
+        val wanted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            arrayOf(
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.BLUETOOTH_ADVERTISE,
+                Manifest.permission.BLUETOOTH_CONNECT
+            )
+        } else {
+            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        val missing = wanted.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) return false
+        requestPermissions(missing.toTypedArray(), REQUEST_BLE_PERMISSIONS)
+        return true
+    }
+
+    private fun refreshBleStatus() {
+        if (!::bleStatusText.isInitialized || !::bleConfig.isInitialized) return
+        val status = TelemetryService.currentBleStatus()
+        val config = bleConfig
+        bleStatusText.text = buildString {
+            if (status == null) {
+                appendLine("BLE unlock: controller not running (service starting or BLE failed to start)")
+                appendLine(
+                    "Connection unlock (stored): " +
+                        if (config.connectionUnlockEnabled) "enabled" else "disabled"
+                )
+                appendLine(
+                    "Proximity unlock (stored): " +
+                        if (config.proximityUnlockEnabled) "enabled" else "disabled"
+                )
+                appendLine(
+                    "Secret: " + if (config.secretProvisioned) "provisioned" else "not provisioned"
+                )
+            } else {
+                appendLine("Capabilities: ${status.capabilities.summary()}")
+                append("Connection unlock: ")
+                    .append(if (status.connectionEnabled) "enabled" else "disabled")
+                    .append("    gatt server: ").append(yesNo(status.gattServerOpen))
+                    .appendLine("    advertising: ${yesNo(status.advertising)}")
+                append("Proximity unlock: ")
+                    .append(if (status.proximityEnabled) "enabled" else "disabled")
+                    .appendLine("    scanning: ${yesNo(status.scanning)}")
+                appendLine("Secret provisioned: ${yesNo(status.secretProvisioned)}")
+                appendLine(
+                    "Consecutive auth failures: ${status.consecutiveAuthFailures}" +
+                        "    last result code: ${status.lastResultCode}"
+                )
+                val request = status.lastRequest
+                if (request == null) {
+                    appendLine("Last request: none")
+                } else {
+                    val gateText = request.gateDecision?.let { decision ->
+                        if (decision.allowed) "allowed" else "denied (${decision.denyReason})"
+                    } ?: "not evaluated (auth)"
+                    appendLine("Last request: ${request.source} at ${formatTime(request.atMs)}")
+                    appendLine(
+                        "  auth ok: ${yesNo(request.authOk)}    gate: $gateText" +
+                            "    actuator: ${request.actuatorResult ?: "-"}"
+                    )
+                }
+                appendLine("Last error: ${status.lastError ?: "none"}")
+            }
+        }
+    }
+
     // --- small view helpers ---------------------------------------------
 
     private fun sectionTitle(value: String): TextView =
@@ -792,6 +1042,7 @@ class MainActivity : Activity() {
     companion object {
         private const val REQUEST_LOCATION_PERMISSION = 1001
         private const val REQUEST_BACKGROUND_LOCATION = 1002
+        private const val REQUEST_BLE_PERMISSIONS = 4401
         private const val STATUS_REFRESH_MS = 1_000L
         private val TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.US)
         private val ERROR_COLOR = 0xFFB00020.toInt()

@@ -1,0 +1,323 @@
+# BLE unlock protocol (scooter side, log-only phase)
+
+Experimental scooter-side implementation of BLE unlock for the Ola HA
+telemetry app (`com.olaha.telemetry`). **Phase 1 is log-only:** requests are
+authenticated, passed through safety interlocks and rate limiting, and
+logged — but the vehicle is **not** unlocked, because no CAN actuation is
+wired yet. This document describes the wire protocol, the scooter-side
+state machines, the security model, and what Phase 2 still has to confirm.
+
+Two independent behaviours mirror the OEM app. Both are **off by default**
+and can be enabled separately in MainActivity ("BLE unlock (experimental —
+log only)"):
+
+1. **Connection unlock** — the phone connects over GATT, authenticates with
+   a challenge–response proof, then requests unlock.
+2. **Proximity unlock** — the phone advertises an authenticated token; the
+   scooter scans for it and, after a dwell check, requests unlock. (The
+   token is the authentication; there is no GATT connection in this flow.)
+
+Settings live in their own preferences file `ola_ble_unlock` (separate from
+`ola_telemetry` and `ola_companion`, ADR-0002):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `connection_unlock_enabled` | `false` | Enable connection unlock |
+| `proximity_unlock_enabled` | `false` | Enable proximity unlock |
+| `ble_secret_hex` | `""` | 32-byte shared secret as 64 hex chars |
+| `proximity_rssi_threshold_dbm` | `-70` | Clamped to −90…−50 dBm |
+| `last_proximity_counter` | `0` | Last accepted proximity counter (persisted) |
+
+Enabling either toggle without a valid 64-hex secret is rejected by
+`BleSettingsValidator`; nothing is saved in that case.
+
+## UUIDs
+
+Fixed random v4 UUIDs (constants in `BleUnlockController`):
+
+| Role | UUID |
+|---|---|
+| GATT service (connection unlock) | `f3f9d4f9-59a1-43a0-ad0b-b8f68a5a5af6` |
+| Challenge characteristic | `4652ecce-b9be-4b99-9f90-8a48a70e35a1` |
+| Command characteristic | `472f5a69-392c-4d54-a56d-8780a8093d33` |
+| Status characteristic | `67a1c98f-bedd-40c8-b2ee-b9b0785b3573` |
+| Client Characteristic Configuration (CCCD, standard) | `00002902-0000-1000-8000-00805f9b34fb` |
+| Proximity service (phone advertises this UUID) | `f168e84f-e3ad-430e-ad43-825296b11362` |
+
+## GATT characteristics
+
+| Characteristic | Properties | Payload |
+|---|---|---|
+| Challenge | READ | 32-byte nonce (see below) |
+| Command | WRITE (with response) | `0x01 ‖ proof[32]` (33 bytes). Anything else is malformed. |
+| Status | READ, NOTIFY (via CCCD) | 1-byte result code (below) |
+
+Reads support byte-offset chunking (`core` specification style): the server
+returns `payload[offset..]`; a bad offset returns `GATT_INVALID_OFFSET`.
+
+### Challenge / nonce lifecycle
+
+- A fresh 32-byte nonce is issued per device address when the device
+  connects.
+- Each read of the challenge characteristic generates a **fresh** nonce and
+  replaces the previous one for that device — only the most recently issued
+  nonce is valid ("latest read wins"). Clients should read once, then write.
+- The nonce is **single-use**: it is consumed on *any* command write that
+  carries a well-formed proof, whether verification succeeds or fails. A
+  failed attempt cannot be retried against the same nonce, and a successful
+  proof cannot be replayed.
+- Disconnecting clears the device's pending nonce.
+
+### Connection auth flow
+
+```
+Phone                                    Scooter
+  |  connect (GATT)                        |
+  |--------------------------------------->|
+  |  read challenge                        |  fresh nonce issued
+  |<---------------------------------------|
+  |  proof = HMAC-SHA256(secret,           |
+  |          ASCII "unlock-v1" ‖ nonce)    |
+  |  write command: 0x01 ‖ proof           |
+  |--------------------------------------->|
+  |                                        |  consume nonce, verify proof
+  |                                        |  (constant-time compare)
+  |                                        |  record auth outcome, run
+  |                                        |  UnlockGate, then actuator
+  |  write response: 1 result-code byte    |
+  |<---------------------------------------|
+  |  (optional) subscribe to status        |
+  |  notifications for later results       |
+  |<---------------------------------------|
+```
+
+Proof verification uses `MessageDigest.isEqual` (constant-time). The secret
+never crosses the link; only the HMAC does.
+
+### Result codes
+
+One byte, returned as the command write response (transport still reports
+`GATT_SUCCESS` so the client can read the application result) and mirrored
+in the status characteristic (read + notify on change):
+
+| Code | Meaning |
+|---:|---|
+| 0 | Idle (no request evaluated yet this run) |
+| 1 | Accepted — actuator accepted (Phase 2; log-only actuator returns 5, so 1 is not produced in Phase 1) |
+| 2 | Authentication failed (bad/missing/stale proof or nonce) |
+| 3 | Denied by interlock (`DISABLED`, `NO_SECRET`, `ALREADY_UNLOCKED`, `NOT_LOCKED_KNOWN`, `MOVING_OR_SPEED_UNKNOWN`, `VEHICLE_NOT_PARKED`, `STALE_CAN`) |
+| 4 | Rate limited or locked out (`RATE_LIMITED`, `LOCKED_OUT`) |
+| 5 | Actuator did not accept (Phase 1: `NOT_IMPLEMENTED`; Phase 2 failures map here too) |
+| 6 | Malformed payload (not exactly `0x01 ‖ 32-byte proof`) |
+
+Malformed payloads are not counted as authentication failures. Auth
+failures are only counted when a well-formed proof fails verification.
+
+## Proximity flow
+
+The **phone** advertises (the scooter only scans). The phone must include,
+as **service data for the proximity service UUID**, exactly 20 bytes:
+
+```
+counter[8] || token[12]
+counter = unsigned 64-bit big-endian, strictly increasing per advertisement
+token   = HMAC-SHA256(secret, ASCII "prox-v1" ‖ counter)[0..12)
+```
+
+The counter cannot be omitted: a token alone cannot be checked for replay.
+The phone increments the counter for every advertisement it sends and
+persists it (the counter must survive phone restarts, otherwise an old
+counter will be permanently rejected as stale).
+
+Scooter side (`BleUnlockController` scan callback, `BleAuth`):
+
+- Scan filter matches only the proximity service UUID; scan mode is
+  `SCAN_MODE_LOW_POWER`.
+- Service data that is not exactly 20 bytes is ignored.
+- The token is verified in constant time and accepted only if
+  `counter > lastAcceptedCounter`. On acceptance the new counter is
+  persisted immediately (even if the RSSI is too weak to count towards
+  dwell — a captured weak advertisement must not be replayable closer).
+- A failed verification with a *newer* counter counts as an auth failure
+  towards lockout. A stale/duplicate counter is ignored entirely (genuine
+  but already-seen advertisements, e.g. repeated scan callbacks, must not
+  penalise the owner).
+- A verified token resets the gate's consecutive-auth-failure count.
+
+### Dwell gate (`ProximityGate`)
+
+Advertisements alone do not trigger anything. The scooter requires
+**3 valid-token samples with RSSI ≥ threshold** (default −70 dBm,
+configurable −90…−50) **within a sliding 60 s window**, then runs the
+unlock gate once and enters a 60 s cooldown. Evidence older than 60 s is
+pruned; more than 60 s without any valid-token sample clears the evidence.
+Invalid-token samples never count and never reset the count (documented
+choice: unauthenticated noise/spoofing nearby must not erase evidence of
+the legitimate phone approaching; expiry is purely time-based and applied
+on the next valid sample).
+
+### Why a counter, not time windows
+
+The scooter's wall clock is unreliable (it boots without network time and
+can drift/jump), so time-window token validity cannot be trusted on this
+hardware. A persisted monotonic counter gives replay protection using only
+state both sides control. Gaps are fine (advertisements are lossy); only
+strictly increasing counters are accepted, so any already-seen
+advertisement is rejected forever.
+
+## Interlock gate (`UnlockGate`)
+
+Pure, deterministic (injected clock). Checks, in order — first denial wins:
+
+1. `DISABLED` — the toggle for the request's source is off.
+2. `NO_SECRET` — no usable 32-byte secret provisioned.
+3. `LOCKED_OUT` — 60 s lockout after 5 consecutive auth failures.
+4. `RATE_LIMITED` — less than 5 000 ms since the last *accepted* request.
+5. `STALE_CAN` — CAN telemetry older than 15 s (`StateStore.telemetryFresh()`).
+6. `NOT_LOCKED_KNOWN` — lock state unknown (`locked == null`); fail closed.
+7. `ALREADY_UNLOCKED` — vehicle already unlocked.
+8. `MOVING_OR_SPEED_UNKNOWN` — speed unknown/null or ≠ exactly 0.0 km/h
+   (NaN counts as unknown). **Fail-closed on speed is mandatory.**
+9. `VEHICLE_NOT_PARKED` — vehicle state is known and not `"Parked"`
+   (including `"Unknown"`). A *null* vehicle state is allowed to pass this
+   check only because the stronger interlocks above (fresh CAN,
+   known-locked, known-zero speed) have already passed.
+
+Auth outcomes are fed in separately: failures increment the consecutive
+count (5th failure starts the lockout; failures during an active lockout
+do not extend it, and lockout expiry resets the count), a success resets
+the count and clears lockout. The gate instance survives controller
+restarts, so a settings restart cannot bypass a lockout.
+
+The actuator is invoked **only** when authentication succeeded and the gate
+allowed the request.
+
+## Security notes
+
+- **Secret provisioning/rotation.** The 32-byte secret is generated in
+  MainActivity ("Generate new BLE secret") and displayed once, selectable,
+  like the HA API-key fallback. It is the operator's job to enter the same
+  secret into the phone. Rotating or clearing the scooter secret
+  invalidates the phone until the phone is updated with the same value —
+  the UI warns about this. The secret is never logged in full anywhere;
+  logs/status only ever say provisioned / not provisioned.
+- **No link-layer encryption needed for secret secrecy.** Both flows send
+  only HMAC outputs (connection proof, proximity token). An observer
+  cannot recover the secret from them (HMAC preimage resistance), and each
+  proof is bound to a fresh single-use nonce (connection) or a monotonic
+  counter (proximity). BLE pairing/encryption is therefore not required in
+  Phase 1. (This does not make the *presence* of advertisements or device
+  addresses private — see residual risks.)
+- **Brute force.** Connection proof is a full 256-bit HMAC over a 256-bit
+  nonce; proximity token is a truncated 96-bit HMAC over a known counter.
+  Online guessing is infeasible; the 5-failure lockout is defence-in-depth
+  and anti-spam, not the primary barrier.
+- **Residual proximity risks (accepted for Phase 1, revisit at Phase 2):**
+  - *Relay / first-seen replay.* An attacker who captures a
+    not-yet-seen advertisement can replay it (possibly amplified) before
+    the legitimate phone's next advertisement advances the counter. RSSI
+    checks raise the bar (the replay must appear strong and repeated for
+    60 s) but do not cryptographically prove distance. BLE RSSI is not a
+    secure ranging primitive.
+  - *Residual replay via phone counter regression.* If the phone loses or
+    resets its persisted counter, its advertisements will be rejected as
+    stale until its counter passes the scooter's stored value; conversely
+    the phone must never reuse counter values.
+  - *Availability.* An attacker flooding spoofed advertisements with newer
+    counters but bad tokens can drive the scooter into lockout (60 s
+    cycles), and a strong nearby transmitter can fake RSSI. Phase 1 is
+    log-only; proximity actuation in Phase 2 should re-review this.
+- **Fail-closed posture.** Everything denies by default: toggles off, no
+  secret, unknown/stale/moving state, invalid/stale tokens, missing
+  permissions, absent adapter — all recorded in status, never crashes.
+
+## Controller behaviour summary
+
+- `BleUnlockController` (in `TelemetryService`) is fully contained: every
+  failure is caught, recorded in `BleUnlockStatus.lastError`, and logged;
+  nothing throws into the telemetry service. It starts independently of the
+  companion pipeline and keeps working when that pipeline is disabled.
+- Capabilities are probed at start (adapter present/enabled, LE advertiser
+  present, multiple advertisements, LE 2M / coded PHY / extended
+  advertising) and surfaced in status.
+- Connection unlock: GATT server + `ADVERTISE_MODE_LOW_POWER` advertising
+  of the GATT service UUID (connectable, no timeout) — only when its toggle
+  and a secret are present. `onStartFailure` and `SecurityException`
+  (missing `BLUETOOTH_ADVERTISE`/`BLUETOOTH_CONNECT` on API 31+) are
+  captured into status.
+- Proximity: filtered low-power scan — only when its toggle and a secret
+  are present. `SecurityException` (missing `BLUETOOTH_SCAN`, or
+  `ACCESS_FINE_LOCATION` on API 29–30) is recorded, not fatal.
+- Callbacks never block binder threads: all processing is posted to a
+  main-looper handler.
+- `start()`/`stop()`/`restart()` are idempotent; stop closes the GATT
+  server, stops advertising/scanning, drops pending nonces, subscriptions
+  and the cached secret bytes.
+
+## Phase 2 — CAN actuation TODO
+
+Swap `LogOnlyUnlockActuator` for a real `VehicleUnlockActuator`. Before
+writing any CAN frame, confirm on the bench/vehicle:
+
+1. **CAN id `0x690` (`SOM_BLEto_BCM`) semantics** — the CommandType byte and
+   Data payload layout for an unlock request, including any counter,
+   checksum or "auth success" precondition the BCM expects.
+2. **`WriteCanFrame` format from the Axiom wifican proto** — frame id,
+   payload length, byte order, transport/session requirements. The
+   scooter's current `wifican.proto` is intentionally read-only and omits
+   this RPC; adding writes is a separate, reviewed change.
+3. **Confirmation via `0x144`** — the vehicle actually unlocked
+   (`Vehicle_state_BCM_ULock`: 3.0 = locked, 1.0 = unlocked), plus timeout
+   and failure behaviour when it does not transition. Decide whether
+   result code 1 requires observed `0x144` transition or merely a
+   successful write.
+
+Also re-review at Phase 2: proximity relay risk (above) before enabling
+actuation from advertisements, and whether BLE link encryption/pairing
+should be required for the connection path.
+
+## Pending on-device checks
+
+Nothing BLE has been exercised on the scooter head unit yet (the scooter
+was off-LAN when this was implemented; verification was compile + JVM unit
+tests only). Before trusting Phase 1 behaviour, check on the real head
+unit:
+
+- [ ] Bluetooth adapter present/enabled; capabilities probe values
+      (advertiser support, multiple advertisements, LE 2M/coded/extended).
+- [ ] GATT server opens and the service advertises; a phone can connect,
+      read the challenge, and write a proof (expect result 5 log-only on a
+      parked, locked, stationary vehicle; denial codes otherwise).
+- [ ] Simultaneous advertising (our GATT service) **and** scanning (phone
+      proximity advertisements) on this chipset — some controllers/old
+      stacks cannot do both reliably.
+- [ ] Locked/parked power behaviour: does Bluetooth/GATT/scanning stay
+      alive while the vehicle is parked/locked (the exact state unlock
+      targets), or does the head unit sleep and kill it? What wakes it?
+- [ ] Does the scooter receive proximity advertisements while "asleep" via
+      CAN telemetry timeouts, and does `telemetryFresh()` behave as
+      expected in that state (expect `STALE_CAN` denials)?
+- [ ] Runtime permissions on the head unit's Android version (API 29–30
+      needs `ACCESS_FINE_LOCATION` for scanning; API 31+ needs
+      scan/advertise/connect) and what the granting flow looks like there.
+- [ ] MTU: the 33-byte command write must fit in one ATT write at the
+      negotiated MTU (default 23 is **not** enough for 33 bytes with
+      response — confirm the phone negotiates ≥ 36 or long-write handling;
+      the scooter currently expects a single write).
+- [ ] Duplicate scan callbacks for one physical advertisement (affects
+      dwell counting and stale-token handling).
+- [ ] Phone-side counter persistence across phone restarts/reinstalls,
+      and the operator flow for reconciling counters after secret rotation.
+
+## Known-answer test vectors
+
+For interoperability testing against the phone implementation
+(secret = bytes `0x00..0x1F`, nonce = bytes `0x20..0x3F`):
+
+- Connection proof `HMAC(secret, "unlock-v1" ‖ nonce)` =
+  `f71eaeb71328f047c87dc07b108a7c439e4bce809e49b1c785864e5f4d39dde1`
+- Proximity token, counter 42 =
+  `aa001407e9a36eb8ad5cb965` (first 12 bytes of
+  `HMAC(secret, "prox-v1" ‖ be64(42))`)
+
+These are pinned in `BleAuthTest`.
