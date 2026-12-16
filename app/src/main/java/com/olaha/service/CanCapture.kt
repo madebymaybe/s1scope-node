@@ -227,14 +227,29 @@ class CanCapture(
 
         /**
          * TEMPORARY DEBUG capture set for the stock lock/unlock sequence:
-         * 0x690 SOM_BLEto_BCM, 0x691 BCM_BLEto_SOM,
-         * 0x144 Vehicle_Lock_State_BCM, 0x440 Steering_Lock_Request,
-         * 0x211 Vehicle_Config_Data_1, 0x645 App_Setting_Data,
-         * 0x660 Vehicle_Config_Data_8, 0x6B0 Vehicle_Safety_Alert,
-         * 0x6B4 ACK_Vehicle_Safety_Alert, 0x6D3 WiFi_CApp_request,
-         * 0x6D5 WiFi_CApp_response.
+         * the command cluster (0x61A ACK_CommandFromAPP, 0x6A1
+         * CommandFromAPP, 0x6A2 CommandFromBLE, 0x6A3 BLE_Status_Message,
+         * 0x6A7 Ack_From_HMI_for_BLE, 0x6A9 Passcode_Cmd_From_BLE,
+         * 0x6AA ACK_Passcode_Cmd, 0x6BC CommandFromHMI,
+         * 0x6C0 ACK_CommandFromHMI, 0x6CC Vehicle_HMI_State,
+         * 0x6D0 CommandFromVehicle, 0x6D4 ACK_CommandFromVehicle),
+         * the SOM<->BCM BLE bridge (0x690/0x691), lock state and steering
+         * lock (0x144/0x440), config frames (0x211/0x645/0x660), safety
+         * alerts (0x6B0/0x6B4) and the WiFi CApp channel (0x6D3/0x6D5).
          */
         val CAPTURE_IDS: Set<Int> = setOf(
+            0x61A,
+            0x6A1,
+            0x6A2,
+            0x6A3,
+            0x6A7,
+            0x6A9,
+            0x6AA,
+            0x6BC,
+            0x6C0,
+            0x6CC,
+            0x6D0,
+            0x6D4,
             0x690,
             0x691,
             0x144,
