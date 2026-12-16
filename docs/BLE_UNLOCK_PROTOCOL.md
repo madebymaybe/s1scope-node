@@ -31,6 +31,35 @@ Settings live in their own preferences file `ola_ble_unlock` (separate from
 Enabling either toggle without a valid 64-hex secret is rejected by
 `BleSettingsValidator`; nothing is saved in that case.
 
+## Provisioning
+
+The phone does not need the 64-char secret retyped by hand. Once the phone
+has paired with the scooter (it holds the scooter API key from
+`POST /api/v1/pair`), it can fetch the currently provisioned BLE secret over
+the LAN from the existing scooter HTTP API (port 8765, plaintext — trusted
+LAN only, like the rest of `ApiServer`):
+
+```
+GET /api/v1/ble-secret
+x-api-key: <scooter API key>
+```
+
+Auth is the same `x-api-key` check as `GET /api/v1/state`, and non-read
+methods are rejected the same way. Responses:
+
+| Status | Body | Meaning |
+|---|---|---|
+| `200 OK` | `{"ble_secret_hex":"<64 lowercase hex>"}` | A secret is provisioned |
+| `401 Unauthorized` | `{"detail":"invalid API key"}` | API key missing or wrong |
+| `404 Not Found` | `{"detail":"ble secret not provisioned"}` | Authorized, but no valid secret provisioned |
+| `405 Method Not Allowed` | `{"detail":"method not allowed"}` | Non-read method (e.g. `POST`) |
+
+The secret is read fresh from `BleConfigStore` on every request, so rotating
+or clearing it in MainActivity takes effect immediately. The value is never
+written to logs. In the phone app this is the "Fetch secret from scooter
+(LAN)" action; MainActivity's selectable secret display remains as a manual
+fallback.
+
 ## UUIDs
 
 Fixed random v4 UUIDs (constants in `BleUnlockController`):
@@ -196,11 +225,12 @@ allowed the request.
 
 - **Secret provisioning/rotation.** The 32-byte secret is generated in
   MainActivity ("Generate new BLE secret") and displayed once, selectable,
-  like the HA API-key fallback. It is the operator's job to enter the same
-  secret into the phone. Rotating or clearing the scooter secret
-  invalidates the phone until the phone is updated with the same value —
-  the UI warns about this. The secret is never logged in full anywhere;
-  logs/status only ever say provisioned / not provisioned.
+  like the HA API-key fallback. A paired phone can fetch it automatically
+  over the LAN (see [Provisioning](#provisioning)); manual entry is only a
+  fallback. Rotating or clearing the scooter secret invalidates the phone
+  until the phone is updated with the same value — the UI warns about this.
+  The secret is never logged in full anywhere; logs/status only ever say
+  provisioned / not provisioned.
 - **No link-layer encryption needed for secret secrecy.** Both flows send
   only HMAC outputs (connection proof, proximity token). An observer
   cannot recover the secret from them (HMAC preimage resistance), and each

@@ -33,6 +33,7 @@ import com.olaha.service.companion.RelayTransport
 import com.olaha.service.companion.SnapshotStateStore
 import com.olaha.service.companion.SyncStateStore
 import com.olaha.service.companion.SyncStatus
+import com.olaha.service.ble.BleConfigStore
 import com.olaha.service.ble.BleUnlockController
 import com.olaha.service.ble.BleUnlockStatus
 import com.olaha.service.ble.BleVehicleSnapshot
@@ -93,6 +94,7 @@ class TelemetryService : Service() {
         }
         createChannel()
         applyForegroundServiceType()
+        val bleConfigStore = BleConfigStore(this)
         api = ApiServer(
             state = state,
             apiKey = apiKey(this),
@@ -104,6 +106,9 @@ class TelemetryService : Service() {
                 if (rotated != null) Log.i(TAG, "pairing succeeded; pairing code rotated")
                 rotated != null
             },
+            // Read fresh per request so a rotation applies without a restart;
+            // the secret value itself is never logged.
+            bleSecretHex = { bleConfigStore.load().bleSecretHex },
             onReady = { nsd = NsdAdvertiser(this).also { it.start() } },
         ).also { it.start() }
         scope.launch { collectCan() }

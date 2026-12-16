@@ -29,6 +29,7 @@ class ApiServerTest {
     private var server: ApiServer? = null
     private var port: Int = 0
     private val pairingCode = AtomicReference(PAIRING_CODE)
+    private val bleSecretHex = AtomicReference("")
 
     @Before
     fun setUp() {
@@ -79,6 +80,100 @@ class ApiServerTest {
         )
         assertEquals("200 OK", response.status)
         assertTrue(response.body.contains("\"connected\""))
+    }
+
+    @Test
+    fun bleSecretWithApiKeyReturnsProvisionedSecret() {
+        bleSecretHex.set(BLE_SECRET_HEX)
+        val response = request(
+            "GET /api/v1/ble-secret HTTP/1.1",
+            headers = mapOf("X-Api-Key" to API_KEY)
+        )
+        assertEquals("200 OK", response.status)
+        assertEquals(
+            """{"ble_secret_hex":"$BLE_SECRET_HEX"}""",
+            response.body
+        )
+    }
+
+    @Test
+    fun bleSecretReturns404WhenNotProvisioned() {
+        // The provider resets to "" in startServer, i.e. not provisioned.
+        val response = request(
+            "GET /api/v1/ble-secret HTTP/1.1",
+            headers = mapOf("X-Api-Key" to API_KEY)
+        )
+        assertEquals("404 Not Found", response.status)
+        assertEquals(
+            """{"detail":"ble secret not provisioned"}""",
+            response.body
+        )
+    }
+
+    @Test
+    fun bleSecretRequiresApiKeyAndDoesNotLeakIt() {
+        bleSecretHex.set(BLE_SECRET_HEX)
+        val missing = request("GET /api/v1/ble-secret HTTP/1.1")
+        assertEquals("401 Unauthorized", missing.status)
+        assertEquals("""{"detail":"invalid API key"}""", missing.body)
+        assertFalse("401 body leaked the BLE secret", missing.body.contains(BLE_SECRET_HEX))
+        val wrong = request(
+            "GET /api/v1/ble-secret HTTP/1.1",
+            headers = mapOf("X-Api-Key" to "wrong")
+        )
+        assertEquals("401 Unauthorized", wrong.status)
+        assertEquals("""{"detail":"invalid API key"}""", wrong.body)
+        assertFalse("401 body leaked the BLE secret", wrong.body.contains(BLE_SECRET_HEX))
+    }
+
+    @Test
+    fun bleSecretRejectsNonReadMethods() {
+        bleSecretHex.set(BLE_SECRET_HEX)
+        val response = request(
+            "POST /api/v1/ble-secret HTTP/1.1",
+            headers = mapOf("X-Api-Key" to API_KEY)
+        )
+        assertEquals("405 Method Not Allowed", response.status)
+        assertEquals("""{"detail":"method not allowed"}""", response.body)
+        assertFalse("405 body leaked the BLE secret", response.body.contains(BLE_SECRET_HEX))
+    }
+
+    @Test
+    fun bleSecretIsReadFreshPerRequestAndNormalizedToLowercase() {
+        val headers = mapOf("X-Api-Key" to API_KEY)
+        assertEquals(
+            "404 Not Found",
+            request("GET /api/v1/ble-secret HTTP/1.1", headers = headers).status
+        )
+        bleSecretHex.set(BLE_SECRET_HEX.uppercase())
+        val provisioned = request("GET /api/v1/ble-secret HTTP/1.1", headers = headers)
+        assertEquals("200 OK", provisioned.status)
+        assertTrue(
+            provisioned.body.contains("\"ble_secret_hex\":\"$BLE_SECRET_HEX\"")
+        )
+        bleSecretHex.set("")
+        assertEquals(
+            "404 Not Found",
+            request("GET /api/v1/ble-secret HTTP/1.1", headers = headers).status
+        )
+    }
+
+    @Test
+    fun bleSecretReturns404WhenStoredValueIsMalformed() {
+        // Malformed values are not a provisioned secret (see BleConfig) and
+        // must not be echoed back to the phone.
+        val malformed = "zz".repeat(32)
+        bleSecretHex.set(malformed)
+        val response = request(
+            "GET /api/v1/ble-secret HTTP/1.1",
+            headers = mapOf("X-Api-Key" to API_KEY)
+        )
+        assertEquals("404 Not Found", response.status)
+        assertEquals(
+            """{"detail":"ble secret not provisioned"}""",
+            response.body
+        )
+        assertFalse("404 body leaked the stored value", response.body.contains(malformed))
     }
 
     @Test
@@ -426,11 +521,13 @@ class ApiServerTest {
         consumePairingCode: () -> Boolean = {
             pairingCode.set(ROTATED_PAIRING_CODE)
             true
-        }
+        },
+        bleSecretHexSource: () -> String = { bleSecretHex.get() }
     ) {
         server?.stop()
         server = null
         pairingCode.set(PAIRING_CODE)
+        bleSecretHex.set("")
         port = ServerSocket(0).use { it.localPort }
         val ready = CountDownLatch(1)
         val started = ApiServer(
@@ -438,6 +535,7 @@ class ApiServerTest {
             apiKey = API_KEY,
             pairingCode = pairingCodeSource,
             consumePairingCode = consumePairingCode,
+            bleSecretHex = bleSecretHexSource,
             onReady = {
                 ready.countDown()
                 onReady()
@@ -553,5 +651,6 @@ class ApiServerTest {
         private const val API_KEY = "test-api-key"
         private const val PAIRING_CODE = "123456"
         private const val ROTATED_PAIRING_CODE = "654321"
+        private val BLE_SECRET_HEX = "0123456789abcdef".repeat(4)
     }
 }

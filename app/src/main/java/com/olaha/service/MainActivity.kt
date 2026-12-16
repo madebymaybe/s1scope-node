@@ -736,7 +736,10 @@ class MainActivity : Activity() {
         group.addView(bodyText(
             "Warning: rotating the secret (generating or clearing it) invalidates this " +
                 "scooter for the phone until the phone is updated with the same secret. " +
-                "Press Apply to save the secret and restart BLE unlock."
+                "Press Apply to save the secret and restart BLE unlock. The phone can fetch " +
+                "the secret automatically: pair the phone with this scooter, then use " +
+                "\"Fetch secret from scooter (LAN)\" in the phone app — manual copying of " +
+                "the 64-char secret is not required."
         ))
 
         addInput(

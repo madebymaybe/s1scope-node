@@ -30,8 +30,8 @@ import org.json.JSONObject
  * travel in clear text over the wire. It is meant for a trusted, private LAN
  * (or the head unit's own hotspot) only - never expose it to a public network.
  *
- * Method handling: GET/HEAD are allowed on the health and state routes, POST
- * on the pairing route. A non-POST request to /api/v1/pair now returns 405
+ * Method handling: GET/HEAD are allowed on the health, state and ble-secret
+ * routes, POST on the pairing route. A non-POST request to /api/v1/pair now returns 405
  * without an auth check; older versions fell through to 401/404. Home
  * Assistant only uses POST for pairing, so this is an intentional change.
  */
@@ -46,6 +46,12 @@ class ApiServer(
      * @return true only when the replacement is durably persisted.
      */
     private val consumePairingCode: () -> Boolean,
+    /**
+     * Live BLE unlock secret (64 lowercase hex), read fresh per request so a
+     * rotation takes effect without a restart. Empty means not provisioned.
+     * Its value must never be logged.
+     */
+    private val bleSecretHex: () -> String = { "" },
     private val onReady: () -> Unit,
     private val port: Int = 8765,
     private val readTimeoutMs: Int = READ_TIMEOUT_MS,
@@ -323,6 +329,31 @@ class ApiServer(
                             responseBody = state.json()
                         }
                     }
+                    "/api/v1/ble-secret" -> when {
+                        !authorized -> {
+                            status = "401 Unauthorized"
+                            responseBody = """{"detail":"invalid API key"}"""
+                        }
+                        method !in READ_METHODS -> {
+                            status = METHOD_NOT_ALLOWED
+                            responseBody = """{"detail":"method not allowed"}"""
+                        }
+                        else -> {
+                            // Read fresh per request; never log the value.
+                            val secret = bleSecretHex()
+                                .trim().lowercase(Locale.ROOT)
+                            if (PROVISIONED_BLE_SECRET_HEX.matches(secret)) {
+                                status = "200 OK"
+                                responseBody = JSONObject()
+                                    .put("ble_secret_hex", secret)
+                                    .toString()
+                            } else {
+                                status = "404 Not Found"
+                                responseBody =
+                                    """{"detail":"ble secret not provisioned"}"""
+                            }
+                        }
+                    }
                     else -> {
                         // Preserve the previous auth-before-404 ordering.
                         if (!authorized) {
@@ -566,5 +597,6 @@ class ApiServer(
         private const val METHOD_NOT_ALLOWED = "405 Method Not Allowed"
         private val READ_METHODS = setOf("GET", "HEAD")
         private val HTTP_VERSION = Regex("HTTP/\\d\\.\\d")
+        private val PROVISIONED_BLE_SECRET_HEX = Regex("^[0-9a-f]{64}$")
     }
 }
