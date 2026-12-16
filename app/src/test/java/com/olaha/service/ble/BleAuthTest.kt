@@ -147,6 +147,34 @@ class BleAuthTest {
     }
 
     @Test
+    fun matchesProximityTokenAcceptsValidToken() {
+        val token42 = BleAuth.proximityToken(secret, 42L)
+        assertTrue(BleAuth.matchesProximityToken(secret, 42L, token42))
+    }
+
+    @Test
+    fun matchesProximityTokenRejectsWrongTokenWrongCounterAndWrongSecret() {
+        val token42 = BleAuth.proximityToken(secret, 42L)
+        val tampered = token42.copyOf().also { it[0] = (it[0] + 1).toByte() }
+        assertFalse(BleAuth.matchesProximityToken(secret, 42L, tampered))
+        // Token minted for counter 41 must not match when presented as 42.
+        assertFalse(
+            BleAuth.matchesProximityToken(secret, 42L, BleAuth.proximityToken(secret, 41L))
+        )
+        assertFalse(
+            BleAuth.matchesProximityToken(ByteArray(32) { 0x55 }, 42L, token42)
+        )
+    }
+
+    @Test
+    fun matchesProximityTokenRejectsMalformedSizesAndNegativeCounter() {
+        val token42 = BleAuth.proximityToken(secret, 42L)
+        assertFalse(BleAuth.matchesProximityToken(secret, 42L, token42.copyOf(11)))
+        assertFalse(BleAuth.matchesProximityToken(ByteArray(31), 42L, token42))
+        assertFalse(BleAuth.matchesProximityToken(secret, -1L, token42))
+    }
+
+    @Test
     fun proximityWrongTokenWrongSecretAndBadSizesAreRejected() {
         val token42 = BleAuth.proximityToken(secret, 42L)
         val tampered = token42.copyOf().also { it[0] = (it[0] + 1).toByte() }

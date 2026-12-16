@@ -195,10 +195,18 @@ Scooter side (`BleUnlockController` scan callback, `BleAuth`):
   `counter > lastAcceptedCounter`. On acceptance the new counter is
   persisted immediately (even if the RSSI is too weak to count towards
   dwell — a captured weak advertisement must not be replayable closer).
-- A failed verification with a *newer* counter counts as an auth failure
-  towards lockout. A stale/duplicate counter is ignored entirely (genuine
-  but already-seen advertisements, e.g. repeated scan callbacks, must not
-  penalise the owner).
+- A failed verification with a *newer* — or current — counter counts as an
+  auth failure towards lockout. A stale counter (`counter <
+  lastAcceptedCounter`) is ignored entirely (already-seen advertisements
+  replayed later must not penalise the owner or count towards anything).
+- Genuine duplicate advertisements (same *current* counter,
+  `counter == lastAcceptedCounter`, with a token that matches that counter)
+  count towards dwell, using each sample's RSSI — the phone repeats one
+  counter for an extended period, so without this the 3-samples-in-60-s
+  dwell requirement would be nearly unreachable. Nothing is persisted for
+  duplicates (the counter is unchanged); replay protection is preserved
+  because only the current counter's duplicates count — older-counter
+  replays never count towards dwell.
 - A verified token resets the gate's consecutive-auth-failure count.
 
 ### Dwell gate (`ProximityGate`)
@@ -219,8 +227,9 @@ The scooter's wall clock is unreliable (it boots without network time and
 can drift/jump), so time-window token validity cannot be trusted on this
 hardware. A persisted monotonic counter gives replay protection using only
 state both sides control. Gaps are fine (advertisements are lossy); only
-strictly increasing counters are accepted, so any already-seen
-advertisement is rejected forever.
+strictly increasing counters advance the persisted counter, so once a
+newer counter has been seen any older advertisement is rejected forever
+(duplicates of the *current* counter only count towards dwell, as above).
 
 ## Interlock gate (`UnlockGate`)
 

@@ -105,6 +105,25 @@ object BleAuth {
     }
 
     /**
+     * Pure, stateless token check for a single [counter]: recomputes the
+     * expected truncated HMAC for that counter (via [proximityToken]) and
+     * compares it to [token] in constant time. Returns false (rather than
+     * throwing) for a malformed secret/token size or a negative counter.
+     *
+     * This does not advance or persist any counter, and by itself grants
+     * nothing: callers must only use it for advertisements whose counter is
+     * already the last accepted counter (genuine duplicates of the current
+     * advertisement), never to accept a new counter — that remains
+     * [verifyProximityToken]'s job.
+     */
+    fun matchesProximityToken(secret: ByteArray, counter: Long, token: ByteArray): Boolean {
+        if (secret.size != SECRET_BYTES || token.size != TOKEN_BYTES) return false
+        if (counter < 0L) return false
+        val expected = proximityToken(secret, counter)
+        return constantTimeEquals(expected, token)
+    }
+
+    /**
      * Stateful proximity verification. Returns the new last-accepted counter
      * (i.e. [counter] itself) on success, or null when the counter does not
      * advance past [lastAcceptedCounter] or the token does not match. The
@@ -119,8 +138,7 @@ object BleAuth {
     ): Long? {
         if (secret.size != SECRET_BYTES || token.size != TOKEN_BYTES) return null
         if (counter <= lastAcceptedCounter || counter < 0L) return null
-        val expected = proximityToken(secret, counter)
-        return if (constantTimeEquals(expected, token)) counter else null
+        return if (matchesProximityToken(secret, counter, token)) counter else null
     }
 }
 

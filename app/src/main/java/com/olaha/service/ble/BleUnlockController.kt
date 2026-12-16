@@ -796,13 +796,30 @@ class BleUnlockController(
     /**
      * Handles one proximity advertisement on the handler thread. Service
      * data for [PROXIMITY_SERVICE_UUID] must be exactly 20 bytes:
-     * 8-byte big-endian counter || 12-byte token. A verified token advances
-     * and persists the accepted counter (even when RSSI is too weak to count
-     * towards dwell, so captured weak advertisements cannot be replayed
-     * closer later) and resets the gate's auth-failure run. A token that
-     * fails verification with a *newer* counter counts as an auth failure; a
-     * stale/duplicate counter is ignored entirely (the token may be genuine
-     * but already seen, e.g. a repeated scan callback).
+     * 8-byte big-endian counter || 12-byte token.
+     *
+     * Counter handling, relative to the last accepted counter:
+     * - *Newer* (`counter > last`): a verified token advances and persists
+     *   the accepted counter (even when RSSI is too weak to count towards
+     *   dwell, so captured weak advertisements cannot be replayed closer
+     *   later), resets the gate's auth-failure run and feeds the dwell
+     *   gate. A token that fails verification with a newer counter counts
+     *   as an auth failure.
+     * - *Current duplicate* (`counter == last`): the phone repeats the same
+     *   advertisement (same counter) for an extended period, so the scanner
+     *   legitimately delivers the current counter many times. A genuine
+     *   duplicate — its token matches that counter
+     *   ([BleAuth.matchesProximityToken]) — therefore counts towards dwell
+     *   with this sample's RSSI and resets the auth-failure run, without
+     *   persisting anything (the counter is unchanged). A duplicate counter
+     *   whose token does not match counts as an auth failure.
+     * - *Older* (`counter < last`): ignored entirely.
+     *
+     * Replay protection is preserved: only duplicates of the *current*
+     * counter can count towards dwell, and only with a valid token for that
+     * counter. Once a newer counter is accepted and persisted, the previous
+     * counter becomes older and never counts again — older-counter replays
+     * never feed the gate.
      */
     private fun handleScanResult(result: ScanResult) {
         try {
@@ -814,21 +831,32 @@ class BleUnlockController(
             val token = serviceData.copyOfRange(BleAuth.COUNTER_BYTES, PROXIMITY_SERVICE_DATA_BYTES)
             val nowMs = clockMs()
 
-            val accepted = BleAuth.verifyProximityToken(
-                secret, counter, token, lastProximityCounterValue
-            )
-            if (accepted == null) {
-                if (counter > lastProximityCounterValue) {
-                    gate.recordAuthFailure(nowMs)
+            when {
+                counter > lastProximityCounterValue -> {
+                    val accepted = BleAuth.verifyProximityToken(
+                        secret, counter, token, lastProximityCounterValue
+                    )
+                    if (accepted == null) {
+                        gate.recordAuthFailure(nowMs)
+                        return
+                    }
+                    lastProximityCounterValue = accepted
+                    try {
+                        configStore?.saveLastProximityCounter(accepted)
+                    } catch (error: Exception) {
+                        recordError("BLE proximity counter persist failed: ${error.message}")
+                    }
                 }
-                return
-            }
-
-            lastProximityCounterValue = accepted
-            try {
-                configStore?.saveLastProximityCounter(accepted)
-            } catch (error: Exception) {
-                recordError("BLE proximity counter persist failed: ${error.message}")
+                counter == lastProximityCounterValue -> {
+                    // Genuine duplicate of the current advertisement: counts
+                    // towards dwell below, but nothing is persisted and the
+                    // counter does not change.
+                    if (!BleAuth.matchesProximityToken(secret, counter, token)) {
+                        gate.recordAuthFailure(nowMs)
+                        return
+                    }
+                }
+                else -> return // counter < last: anti-replay, ignore entirely
             }
             gate.recordAuthSuccess()
 
