@@ -70,6 +70,7 @@ message ScooterFrame {
     RegisterPhone register_phone = 3;
     RevokePhone revoke_phone = 4;
     EncryptedBatch batch = 5;
+    LiveTelemetryFrame live_telemetry = 6;
   }
 }
 
@@ -118,6 +119,39 @@ message EncryptedBatch {
   // BATCH_KIND_GAP carries scooter-authenticated gap records: those are the
   // only terminal loss assertion. The relay never sets or interprets kind.
   BatchKind kind = 8;
+}
+
+// Ephemeral, latest-wins live telemetry for low-latency display while away
+// from the scooter. This is a display hint in addition to (never a
+// replacement for) queued EncryptedBatch sync: the relay does not store it,
+// does not deduplicate it, and does not quota-account it; it carries no
+// acknowledgement; the phone does not insert it into history; and it must
+// not advance any cursor or watermark, authorize deletion, or assert loss.
+// If no addressed phone is currently connected, the relay drops the frame.
+// Stale frames are harmless because the phone checks freshness before
+// displaying them; latest wins. The relay treats payload as opaque bytes:
+// it MUST NOT parse, log, or store it. Payload v1 is UTF-8 JSON identical
+// in shape to the scooter's GET /api/v1/state response; payload_version = 1
+// identifies that shape.
+// TODO(security): future encryption will replace payload bytes with an
+// opaque envelope (likely under a new payload_version) without changing
+// this framing; the relay must remain opaque either way.
+message LiveTelemetryFrame {
+  // Must equal the authenticated scooter identity.
+  bytes scooter_id = 1;
+  // Empty = deliver to all currently connected phones registered for this
+  // scooter; non-empty = deliver only to that phone, which must be
+  // registered for this scooter.
+  bytes phone_id = 2;
+  uint64 sent_at_unix_ms = 3;
+  // Informational only: newest queued sequence known to the scooter at
+  // publication time. NOT a watermark and never an ack; must not be used
+  // to advance any cursor, authorize deletion, or assert completeness.
+  uint64 latest_sequence = 4;
+  // Opaque to the relay. v1: UTF-8 JSON identical in shape to the scooter's
+  // GET /api/v1/state response. See TODO(security) above.
+  bytes payload = 5;
+  uint32 payload_version = 6;
 }
 
 enum BatchKind {
@@ -199,6 +233,7 @@ message PhoneDelivery {
     // Advisory only; never terminates loss or advances a cursor.
     DeliveryGap gap = 2;
     RelayChallenge challenge = 3;
+    LiveTelemetryFrame live_telemetry = 4;
   }
 }
 
