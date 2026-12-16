@@ -130,12 +130,110 @@ class UnlockGateTest {
         assertAllowed(UnlockGate(), validInput(vehicleState = null))
     }
 
+    // --- Stale CAN: last-known-state rule -----------------------------------
+    // Stale CAN no longer hard-denies: the last-known values must pass the
+    // same state checks as a fresh snapshot (locked, exactly 0.0 km/h,
+    // Parked-or-null vehicle state), with the specific reason per check.
+
     @Test
-    fun staleCanDenies() {
+    fun staleCanWithLastKnownLockedStationaryParkedIsAllowed() {
+        assertAllowed(UnlockGate(), validInput(canFresh = false))
+        assertAllowed(
+            UnlockGate(),
+            validInput(source = UnlockSource.PROXIMITY, canFresh = false)
+        )
+        // Same tolerance as the fresh path: null vehicle state passes once
+        // known-locked and known-zero speed have passed.
+        assertAllowed(
+            UnlockGate(),
+            validInput(canFresh = false, vehicleState = null)
+        )
+    }
+
+    @Test
+    fun staleCanWithUnknownLockStateDeniesNotLockedKnown() {
         assertDenied(
             UnlockGate(),
-            validInput(canFresh = false),
-            UnlockDenyReason.STALE_CAN
+            validInput(canFresh = false, locked = null),
+            UnlockDenyReason.NOT_LOCKED_KNOWN
+        )
+    }
+
+    @Test
+    fun staleCanWithLastKnownUnlockedDeniesAlreadyUnlocked() {
+        assertDenied(
+            UnlockGate(),
+            validInput(canFresh = false, locked = false),
+            UnlockDenyReason.ALREADY_UNLOCKED
+        )
+    }
+
+    @Test
+    fun staleCanWithUnknownOrNonZeroSpeedDeniesMovingOrSpeedUnknown() {
+        assertDenied(
+            UnlockGate(),
+            validInput(canFresh = false, speedKmh = null),
+            UnlockDenyReason.MOVING_OR_SPEED_UNKNOWN
+        )
+        assertDenied(
+            UnlockGate(),
+            validInput(canFresh = false, speedKmh = 0.5),
+            UnlockDenyReason.MOVING_OR_SPEED_UNKNOWN
+        )
+        assertDenied(
+            UnlockGate(),
+            validInput(canFresh = false, speedKmh = Double.NaN),
+            UnlockDenyReason.MOVING_OR_SPEED_UNKNOWN
+        )
+    }
+
+    @Test
+    fun staleCanWithKnownNonParkedStateDeniesVehicleNotParked() {
+        assertDenied(
+            UnlockGate(),
+            validInput(canFresh = false, vehicleState = "Normal"),
+            UnlockDenyReason.VEHICLE_NOT_PARKED
+        )
+        assertDenied(
+            UnlockGate(),
+            validInput(canFresh = false, vehicleState = "Unknown"),
+            UnlockDenyReason.VEHICLE_NOT_PARKED
+        )
+    }
+
+    @Test
+    fun staleCanKeepsToggleSecretLockoutAndRateLimitPrecedence() {
+        // Auth/settings checks still precede the state checks on the
+        // stale path, exactly as on the fresh path.
+        assertDenied(
+            UnlockGate(),
+            validInput(canFresh = false, connectionEnabled = false),
+            UnlockDenyReason.DISABLED
+        )
+        assertDenied(
+            UnlockGate(),
+            validInput(canFresh = false, secretProvisioned = false),
+            UnlockDenyReason.NO_SECRET
+        )
+
+        val lockedOut = UnlockGate()
+        repeat(UnlockGate.MAX_CONSECUTIVE_AUTH_FAILURES) {
+            lockedOut.recordAuthFailure(10_000L)
+        }
+        assertDenied(
+            lockedOut,
+            validInput(nowMs = 10_001L, canFresh = false),
+            UnlockDenyReason.LOCKED_OUT
+        )
+
+        // An accepted stale request starts the rate-limit window like a
+        // fresh one.
+        val gate = UnlockGate()
+        assertAllowed(gate, validInput(nowMs = 10_000L, canFresh = false))
+        assertDenied(
+            gate,
+            validInput(nowMs = 11_000L, canFresh = false),
+            UnlockDenyReason.RATE_LIMITED
         )
     }
 

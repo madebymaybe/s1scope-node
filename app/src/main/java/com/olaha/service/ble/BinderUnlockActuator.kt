@@ -39,9 +39,21 @@ import java.util.concurrent.atomic.AtomicReference
  * failure is [UnlockActuatorResult.FAILED] and recorded in [lastError]
  * (exception type/message only, never parcel contents).
  *
+ * The confirmation window is selected at dispatch from
+ * [canFreshProvider] (`StateStore.telemetryFresh()`): 8 s
+ * ([UnlockConfirmationPoll.TIMEOUT_MS]) when CAN was fresh, 20 s
+ * ([UnlockConfirmationPoll.TIMEOUT_STALE_CAN_MS]) when it was stale —
+ * the normal parked/asleep state — because the command must first wake
+ * the vehicle, then execute, before a fresh `0x144` transition can be
+ * observed. The actuator computes the deadline
+ * (`UnlockConfirmationPoll.timeoutMsFor`) and passes it as `timeoutMs`
+ * into the pure [awaitUnlockConfirmation] helper; the immediate check
+ * and 250 ms polling are unchanged.
+ *
  * Threading: [requestUnlock] BLOCKS the calling thread — first on a bind
  * latch (up to [CONNECT_TIMEOUT_MS], allowing for a cold vehicle-parser
- * service), then for up to [UnlockConfirmationPoll.TIMEOUT_MS] polling
+ * service), then for up to the confirmation window above (8 s fresh /
+ * 20 s stale) polling
  * lock state. It must therefore never be called on the Android main
  * thread; `BleUnlockController` calls it from its dedicated handler
  * thread, which is acceptable. `bindService` itself is posted to the main
@@ -57,6 +69,13 @@ import java.util.concurrent.atomic.AtomicReference
 class BinderUnlockActuator(
     context: Context,
     private val lockedProvider: () -> Boolean?,
+    /**
+     * Whether CAN telemetry is fresh (`StateStore.telemetryFresh()`),
+     * sampled at dispatch to select the confirmation window: fresh →
+     * 8 s, stale → 20 s (vehicle wake + execute). Defaults to fresh
+     * (`{ true }`) for callers/tests that do not supply live telemetry.
+     */
+    private val canFreshProvider: () -> Boolean = { true },
     private val mainHandler: Handler = Handler(Looper.getMainLooper())
 ) : VehicleUnlockActuator {
 
@@ -114,7 +133,21 @@ class BinderUnlockActuator(
                     // lock state outside all binder locks.
                     lastErrorValue = null
                     try {
-                        awaitUnlockConfirmation(lockedProvider)
+                        // Select the confirmation deadline from CAN
+                        // freshness at dispatch: 8 s fresh, 20 s stale
+                        // (parked/asleep vehicle must wake + execute first).
+                        val canFreshAtDispatch = canFreshProvider()
+                        val confirmationTimeoutMs =
+                            UnlockConfirmationPoll.timeoutMsFor(canFreshAtDispatch)
+                        Log.i(
+                            TAG,
+                            "awaiting unlock confirmation: canFreshAtDispatch=" +
+                                "$canFreshAtDispatch timeoutMs=$confirmationTimeoutMs"
+                        )
+                        awaitUnlockConfirmation(
+                            lockedProvider,
+                            timeoutMs = confirmationTimeoutMs
+                        )
                     } catch (error: Exception) {
                         // Confirmation sampling failed after a successful
                         // dispatch; the command may still take effect.

@@ -120,7 +120,8 @@ data class BleUnlockStatus(
  * *not* the main looper. That handler thread performs parsing,
  * verification, gate evaluation and actuation, and sends GATT
  * responses/notifications. Blocking in the actuator (bind latch plus up to
- * 8 s lock-state confirmation polling in [BinderUnlockActuator]) is
+ * 8 s lock-state confirmation polling fresh, or 20 s when CAN was stale
+ * at dispatch and the vehicle must wake first, in [BinderUnlockActuator]) is
  * acceptable precisely because this is a dedicated thread; the Android
  * main thread is never blocked. The handler thread lives for the
  * controller's lifetime (the service owns one controller per process);
@@ -147,7 +148,10 @@ class BleUnlockController(
     private val vehicleSnapshot: () -> BleVehicleSnapshot,
     private val actuator: VehicleUnlockActuator = BinderUnlockActuator(
         context = context,
-        lockedProvider = { vehicleSnapshot().locked }
+        lockedProvider = { vehicleSnapshot().locked },
+        // Sampled by the actuator at dispatch to select the confirmation
+        // window (8 s fresh CAN / 20 s stale CAN for vehicle wake).
+        canFreshProvider = { vehicleSnapshot().canFresh }
     ),
     private val clockMs: () -> Long = { System.currentTimeMillis() }
 ) {

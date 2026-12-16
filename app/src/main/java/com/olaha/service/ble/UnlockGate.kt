@@ -29,7 +29,15 @@ enum class UnlockDenyReason {
     /** Vehicle state is known and is not "Parked". */
     VEHICLE_NOT_PARKED,
 
-    /** CAN telemetry is stale, so interlock inputs cannot be trusted. */
+    /**
+     * CAN telemetry is stale, so interlock inputs cannot be trusted.
+     *
+     * Retained for compatibility only: the gate no longer emits this
+     * reason. Stale CAN now falls through to the last-known-state checks
+     * in [UnlockGate.evaluate] (see its KDoc); the specific reason for a
+     * stale-state denial is now `NOT_LOCKED_KNOWN`, `ALREADY_UNLOCKED`,
+     * `MOVING_OR_SPEED_UNKNOWN` or `VEHICLE_NOT_PARKED` instead.
+     */
     STALE_CAN,
 
     /** An accepted request happened within the minimum interval. */
@@ -72,17 +80,40 @@ data class UnlockGateDecision(
  *    ([UnlockDenyReason.LOCKED_OUT]);
  * 4. at least 5 s must pass between accepted requests
  *    ([UnlockDenyReason.RATE_LIMITED]);
- * 5. CAN telemetry must be fresh ([UnlockDenyReason.STALE_CAN]);
- * 6. lock state must be known ([UnlockDenyReason.NOT_LOCKED_KNOWN]) and locked
+ * 5. lock state must be known ([UnlockDenyReason.NOT_LOCKED_KNOWN]) and locked
  *    ([UnlockDenyReason.ALREADY_UNLOCKED]);
- * 7. speed must be known and exactly 0.0 km/h
+ * 6. speed must be known and exactly 0.0 km/h
  *    ([UnlockDenyReason.MOVING_OR_SPEED_UNKNOWN]) — never actuate on unknown
  *    speed;
- * 8. vehicle state, *when known*, must be "Parked"
+ * 7. vehicle state, *when known*, must be "Parked"
  *    ([UnlockDenyReason.VEHICLE_NOT_PARKED]). A null vehicle state is allowed
- *    to pass this check only because the stronger interlocks above (fresh
- *    CAN, known-locked, known-zero speed) have already passed; a known
+ *    to pass this check only because the stronger interlocks above
+ *    (known-locked, known-zero speed) have already passed; a known
  *    non-"Parked" state (including "Unknown") always denies.
+ *
+ * CAN freshness (`canFresh`, i.e. `StateStore.telemetryFresh()`) does not
+ * appear above as a hard denial any more; it selects which snapshot the
+ * checks 5–7 run against:
+ * - **Fresh CAN** (`canFresh == true`): the inputs are a live snapshot and
+ *   every check applies exactly as ordered above.
+ * - **Stale CAN** (`canFresh == false`): the inputs are the *last-known*
+ *   values retained by `StateStore`, and the request is allowed only if
+ *   those last-known values pass the same checks 5–7 — `locked == true`,
+ *   `speedKmh` exactly `0.0` (null denies), and `vehicleState` null or
+ *   `"Parked"` — with the same denial reasons per failed check. The
+ *   toggle, secret, lockout and rate-limit checks (1–4) run first and
+ *   take precedence in both cases, exactly as before.
+ *
+ * Allowing stale-but-last-known-locked-and-stationary is deliberate and
+ * safe: stale CAN is the *normal parked state* (the vehicle reports
+ * `vehicle_asleep` when parked/locked), not evidence of motion — CAN
+ * asleep implies the vehicle is off/parked. A genuinely moving vehicle
+ * is awake and produces fresh non-zero speed, which check 6 denies. The
+ * binder unlock command itself wakes the vehicle, after which fresh
+ * telemetry resumes. The former hard `STALE_CAN` denial therefore made
+ * unlock (especially proximity, whose whole point is a parked vehicle)
+ * unreachable in the very state it exists for. [UnlockDenyReason.STALE_CAN]
+ * is retained in the enum for compatibility and is no longer emitted.
  *
  * [evaluate] is stateful in exactly one way: an allowed decision records the
  * acceptance time used by the rate limiter. Authentication outcomes are fed
@@ -113,7 +144,11 @@ class UnlockGate {
             return denied(UnlockDenyReason.RATE_LIMITED)
         }
 
-        if (!input.canFresh) return denied(UnlockDenyReason.STALE_CAN)
+        // No hard STALE_CAN denial: freshness selects fresh vs last-known
+        // inputs, but the state checks below apply identically. On the
+        // stale path they therefore require last-known locked == true,
+        // speedKmh exactly 0.0 (null denies) and vehicleState null/"Parked",
+        // denying with the specific reason per check. See class KDoc.
         if (input.locked == null) return denied(UnlockDenyReason.NOT_LOCKED_KNOWN)
         if (!input.locked) return denied(UnlockDenyReason.ALREADY_UNLOCKED)
 

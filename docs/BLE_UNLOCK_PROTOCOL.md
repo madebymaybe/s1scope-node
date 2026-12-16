@@ -137,9 +137,9 @@ in the status characteristic (read + notify on change):
 | Code | Meaning |
 |---:|---|
 | 0 | Idle (no request evaluated yet this run) |
-| 1 | Accepted — the unlock command was dispatched successfully: actuator `CONFIRMED` (the `0x144` transition to unlocked was observed) **or** `DISPATCHED_UNCONFIRMED` (transaction succeeded, no transition observed within 8 s) both map here |
+| 1 | Accepted — the unlock command was dispatched successfully: actuator `CONFIRMED` (the `0x144` transition to unlocked was observed) **or** `DISPATCHED_UNCONFIRMED` (transaction succeeded, no transition observed within the confirmation window — 8 s if CAN was fresh at dispatch, 20 s if it was stale; see [Phase 2 — binder actuation](#phase-2--binder-actuation)) both map here |
 | 2 | Authentication failed (bad/missing/stale proof or nonce) |
-| 3 | Denied by interlock (`DISABLED`, `NO_SECRET`, `ALREADY_UNLOCKED`, `NOT_LOCKED_KNOWN`, `MOVING_OR_SPEED_UNKNOWN`, `VEHICLE_NOT_PARKED`, `STALE_CAN`) |
+| 3 | Denied by interlock (`DISABLED`, `NO_SECRET`, `ALREADY_UNLOCKED`, `NOT_LOCKED_KNOWN`, `MOVING_OR_SPEED_UNKNOWN`, `VEHICLE_NOT_PARKED`). `STALE_CAN` is retained in the `UnlockDenyReason` enum for compatibility but is no longer emitted — stale CAN is decided by the last-known-state checks instead (see [Interlock gate](#interlock-gate-unlockgate)) |
 | 4 | Rate limited or locked out (`RATE_LIMITED`, `LOCKED_OUT`) |
 | 5 | Actuator `NOT_IMPLEMENTED`. Retained for compatibility only — the Phase-2 binder actuator never returns it, so the default build does not emit 5 |
 | 6 | Malformed payload (not exactly `0x01 ‖ 32-byte proof`) |
@@ -250,15 +250,45 @@ Pure, deterministic (injected clock). Checks, in order — first denial wins:
 2. `NO_SECRET` — no usable 32-byte secret provisioned.
 3. `LOCKED_OUT` — 60 s lockout after 5 consecutive auth failures.
 4. `RATE_LIMITED` — less than 5 000 ms since the last *accepted* request.
-5. `STALE_CAN` — CAN telemetry older than 15 s (`StateStore.telemetryFresh()`).
-6. `NOT_LOCKED_KNOWN` — lock state unknown (`locked == null`); fail closed.
-7. `ALREADY_UNLOCKED` — vehicle already unlocked.
-8. `MOVING_OR_SPEED_UNKNOWN` — speed unknown/null or ≠ exactly 0.0 km/h
+5. `NOT_LOCKED_KNOWN` — lock state unknown (`locked == null`); fail closed.
+6. `ALREADY_UNLOCKED` — vehicle already unlocked.
+7. `MOVING_OR_SPEED_UNKNOWN` — speed unknown/null or ≠ exactly 0.0 km/h
    (NaN counts as unknown). **Fail-closed on speed is mandatory.**
-9. `VEHICLE_NOT_PARKED` — vehicle state is known and not `"Parked"`
+8. `VEHICLE_NOT_PARKED` — vehicle state is known and not `"Parked"`
    (including `"Unknown"`). A *null* vehicle state is allowed to pass this
-   check only because the stronger interlocks above (fresh CAN,
-   known-locked, known-zero speed) have already passed.
+   check only because the stronger interlocks above (known-locked,
+   known-zero speed) have already passed.
+
+CAN freshness (`canFresh` = `StateStore.telemetryFresh()`, i.e. vehicle
+frames within 15 s) is **not** a hard denial. It selects which snapshot
+checks 5–8 run against, with the toggle/secret/lockout/rate-limit checks
+(1–4) keeping their precedence in both cases:
+
+- **Fresh CAN** — the inputs are a live snapshot and every check above
+  applies exactly as ordered.
+- **Stale CAN** — the inputs are the *last-known* values retained in
+  `StateStore`, and the request is allowed **only if** those last-known
+  values pass the same checks 5–8: `locked == true` exactly, `speedKmh`
+  exactly `0.0` (null or non-zero denies), and `vehicleState` null or
+  `"Parked"` (same tolerance as the fresh path). Denial reasons are the
+  specific per-check ones: `locked == null` → `NOT_LOCKED_KNOWN`,
+  `locked == false` → `ALREADY_UNLOCKED`, speed null/≠ 0.0 →
+  `MOVING_OR_SPEED_UNKNOWN`, known non-`"Parked"` state →
+  `VEHICLE_NOT_PARKED`. (`STALE_CAN` remains in the `UnlockDenyReason`
+  enum for compatibility and is no longer emitted.)
+
+Rationale: stale CAN (`vehicle_asleep`) is the *normal parked state* —
+the exact locked-and-parked state unlock exists for — not evidence of
+motion. CAN asleep implies the vehicle is off/parked; the binder unlock
+command (tx5) itself wakes the vehicle, after which fresh telemetry
+resumes; and a genuinely moving vehicle is awake and produces fresh
+non-zero speed, which check 7 denies. The former hard `STALE_CAN`
+denial made unlock unreachable in that normal state (observed on
+device: phone tokens validating continuously while the parked, locked,
+asleep vehicle never actuated). Note the stale path still fails closed
+on every unknown: unknown lock state, unknown/non-zero speed and known
+non-parked state all deny — only *known*-locked, *known*-stationary
+last-known state passes.
 
 Auth outcomes are fed in separately: failures increment the consecutive
 count (5th failure starts the lockout; failures during an active lockout
@@ -310,8 +340,12 @@ allowed the request.
     as connection unlock, and the residual risks above remain accepted
     (they should be re-reviewed before any wider rollout).
 - **Fail-closed posture.** Everything denies by default: toggles off, no
-  secret, unknown/stale/moving state, invalid/stale tokens, missing
-  permissions, absent adapter — all recorded in status, never crashes.
+  secret, unknown lock/speed state, known non-parked or moving state,
+  invalid/stale tokens, missing permissions, absent adapter — all
+  recorded in status, never crashes. (Stale CAN alone no longer denies:
+  it is the normal parked/asleep state, and the stale path still
+  requires last-known locked + exactly 0.0 km/h — see
+  [Interlock gate](#interlock-gate-unlockgate).)
 
 ## Controller behaviour summary
 
@@ -381,7 +415,15 @@ only, never parcel contents) recorded in the controller's `lastError`.
 lock-state provider — the same `StateStore.locked` snapshot the
 controller uses for interlocks, i. e. the `0x144` frame's
 `Vehicle_state_BCM_ULock` (3.0 = locked → `true`, 1.0 = unlocked → `false`)
-— immediately, then every **250 ms** up to **8 s**:
+— immediately, then every **250 ms** up to the confirmation deadline
+selected at dispatch from the injected `canFreshProvider`
+(`StateStore.telemetryFresh()`, wired by `BleUnlockController` to
+`vehicleSnapshot().canFresh`): **8 s** if CAN was fresh at dispatch, or
+**20 s** if it was stale — the normal parked/asleep state, where the
+command must first wake the vehicle and then execute before a fresh
+`0x144` transition can appear. The actuator computes the deadline
+(`UnlockConfirmationPoll.timeoutMsFor(canFresh)`) and passes it as
+`timeoutMs` into the pure `awaitUnlockConfirmation` helper:
 
 - `locked == false` → `CONFIRMED` → result code **1**.
 - Still `true` (or unknown/`null`) at the deadline →
@@ -401,16 +443,18 @@ temporary `VdpBinderProbe`, whose binding pattern this reuses, has been
 removed.
 
 **Threading.** `requestUnlock` blocks for up to ~15 s (bind) + ~8 s
-(confirmation). It is called from the controller's dedicated handler
+(confirmation; ~20 s when CAN was stale at dispatch and the vehicle must
+wake first). It is called from the controller's dedicated handler
 thread, where that blocking is acceptable; it must not be called on the
 Android main thread (the actuator refuses with `FAILED` if it detects the
 main thread). The actuator serializes requests internally.
 
-**Safety interlocks: unchanged.** Actuation still happens only after
+**Safety interlocks.** Actuation still happens only after
 authentication succeeds and `UnlockGate` allows the request (toggle on,
-secret provisioned, no lockout/rate-limit, fresh CAN, known-locked,
-exactly 0.0 km/h, parked when state known — see
-[Interlock gate](#interlock-gate-unlockgate)). The actuator performs no
+secret provisioned, no lockout/rate-limit, known-locked, exactly
+0.0 km/h, parked when state known — on fresh CAN from the live snapshot,
+on stale CAN from the last-known values, which must pass the same checks;
+see [Interlock gate](#interlock-gate-unlockgate)). The actuator performs no
 interlock checks of its own. Also re-review before any wider rollout:
 proximity relay risk (above), and whether BLE link encryption/pairing
 should be required for the connection path.
@@ -429,8 +473,8 @@ stationary, locked, in sight**, toggles enabled, secret provisioned):
 3. Expect: `BinderUnlock` logs the bind, commander lookup (tx2) and
    dispatch (tx5, ordinal 1); the vehicle unlocks; the phone gets result
    code **1** with `actuatorResult=CONFIRMED` in the BLE status (or
-   `DISPATCHED_UNCONFIRMED` — still code 1 — if the `0x144` sample was
-   slow/stale). A bind/lookup/command failure must instead give code
+   `DISPATCHED_UNCONFIRMED` — still code 1 — if no `0x144` transition was
+   observed within the 8 s fresh / 20 s stale confirmation window). A bind/lookup/command failure must instead give code
    **7** with the reason in `lastError`, and the vehicle must stay locked.
 4. Only then repeat (re-lock with the OEM app/fob between attempts) and
    exercise the proximity path.
@@ -450,8 +494,13 @@ Other pending checks on the real head unit:
       alive while the vehicle is parked/locked (the exact state unlock
       targets), or does the head unit sleep and kill it? What wakes it?
 - [ ] Does the scooter receive proximity advertisements while "asleep" via
-      CAN telemetry timeouts, and does `telemetryFresh()` behave as
-      expected in that state (expect `STALE_CAN` denials)?
+      CAN telemetry timeouts, and does the stale-CAN rule behave as
+      expected in that state (`telemetryFresh() == false` with last-known
+      locked + exactly 0.0 km/h + Parked/null state should *allow*
+      actuation and wake the vehicle — with the 20 s confirmation window —
+      while last-known unknown/non-zero/non-parked state still denies with
+      `NOT_LOCKED_KNOWN` / `MOVING_OR_SPEED_UNKNOWN` /
+      `VEHICLE_NOT_PARKED`, never `STALE_CAN`)?
 - [ ] Runtime permissions on the head unit's Android version (API 29–30
       needs `ACCESS_FINE_LOCATION` for scanning; API 31+ needs
       scan/advertise/connect) and what the granting flow looks like there.

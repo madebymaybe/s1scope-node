@@ -61,11 +61,30 @@ object UnlockResultCodes {
 
 /** Confirmation-poll timing used after a dispatched vehicle command. */
 object UnlockConfirmationPoll {
-    /** How long to wait for the locked field to flip to unlocked. */
+    /**
+     * How long to wait for the locked field to flip to unlocked when CAN
+     * telemetry was fresh at dispatch.
+     */
     const val TIMEOUT_MS = 8_000L
+
+    /**
+     * How long to wait when CAN telemetry was stale at dispatch: the
+     * binder command must first wake the (asleep, parked) vehicle, then
+     * execute, then produce a fresh `0x144` lock-state transition — so
+     * the window is extended from [TIMEOUT_MS] to 20 s.
+     */
+    const val TIMEOUT_STALE_CAN_MS = 20_000L
 
     /** Interval between locked-state samples. */
     const val POLL_INTERVAL_MS = 250L
+
+    /**
+     * Confirmation deadline for a command dispatched while
+     * [canFresh] (`StateStore.telemetryFresh()` sampled at dispatch):
+     * [TIMEOUT_MS] when fresh, [TIMEOUT_STALE_CAN_MS] when stale.
+     */
+    fun timeoutMsFor(canFresh: Boolean): Long =
+        if (canFresh) TIMEOUT_MS else TIMEOUT_STALE_CAN_MS
 }
 
 /**
@@ -75,6 +94,9 @@ object UnlockConfirmationPoll {
  *
  * The provider is checked immediately, then every [pollIntervalMs] (the
  * final sleep is truncated at the deadline) until [timeoutMs] has elapsed.
+ * Callers select [timeoutMs] for the CAN freshness at dispatch via
+ * [UnlockConfirmationPoll.timeoutMsFor] (8 s fresh; 20 s stale, allowing
+ * the vehicle to wake and execute the command).
  * A still-locked (`true`) or unknown (`null`) state at the deadline returns
  * [UnlockActuatorResult.DISPATCHED_UNCONFIRMED]: the command was already
  * dispatched successfully, so this is not a [UnlockActuatorResult.FAILED].

@@ -129,9 +129,11 @@ class StateStore {
 
     /**
      * Whether fresh vehicle CAN frames arrived within the telemetry timeout.
-     * Used by the BLE unlock interlock, which must fail closed on stale CAN.
-     * Delegates to [refreshAvailability] so the 15 s timeout stays defined
-     * in exactly one place.
+     * Used by the BLE unlock interlock: freshness selects whether the gate
+     * checks a live snapshot or the last-known values (stale CAN is the
+     * normal parked/asleep state; see `UnlockGate`). Delegates to
+     * [refreshAvailability] so the 15 s timeout stays defined in exactly
+     * one place.
      */
     @Synchronized
     fun telemetryFresh(): Boolean = refreshAvailability()

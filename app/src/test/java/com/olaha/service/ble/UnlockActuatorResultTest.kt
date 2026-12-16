@@ -137,6 +137,54 @@ class UnlockActuatorResultTest {
     }
 
     @Test
+    fun confirmationDeadlineDependsOnCanFreshnessAtDispatch() {
+        // Fresh CAN at dispatch: the original 8 s window.
+        assertEquals(8_000L, UnlockConfirmationPoll.TIMEOUT_MS)
+        assertEquals(
+            UnlockConfirmationPoll.TIMEOUT_MS,
+            UnlockConfirmationPoll.timeoutMsFor(canFresh = true)
+        )
+        // Stale CAN at dispatch (parked/asleep): 20 s for wake + execute.
+        assertEquals(20_000L, UnlockConfirmationPoll.TIMEOUT_STALE_CAN_MS)
+        assertEquals(
+            UnlockConfirmationPoll.TIMEOUT_STALE_CAN_MS,
+            UnlockConfirmationPoll.timeoutMsFor(canFresh = false)
+        )
+    }
+
+    @Test
+    fun staleDeadlinePollsForFullTwentySecondsWhenStillLocked() {
+        val clock = FakeClock()
+        val result = awaitUnlockConfirmation(
+            lockedProvider = { true },
+            timeoutMs = UnlockConfirmationPoll.timeoutMsFor(canFresh = false),
+            monotonicMs = clock.monotonic,
+            sleepMs = clock.sleep
+        )
+        assertEquals(UnlockActuatorResult.DISPATCHED_UNCONFIRMED, result)
+        // 20000 ms window at 250 ms polls = exactly 80 sleeps, no overshoot.
+        assertEquals(20_000L, clock.nowMs)
+        assertEquals(80, clock.sleeps.size)
+        assertTrue(clock.sleeps.all { it == 250L })
+    }
+
+    @Test
+    fun unlockObservedAfterFreshDeadlineStillConfirmsWithinStaleDeadline() {
+        val clock = FakeClock()
+        // Locked until 10 s into the window (past the 8 s fresh deadline,
+        // e.g. vehicle wake latency), then unlocked.
+        val result = awaitUnlockConfirmation(
+            lockedProvider = { clock.nowMs < 10_000L },
+            timeoutMs = UnlockConfirmationPoll.timeoutMsFor(canFresh = false),
+            monotonicMs = clock.monotonic,
+            sleepMs = clock.sleep
+        )
+        assertEquals(UnlockActuatorResult.CONFIRMED, result)
+        assertEquals(10_000L, clock.nowMs)
+        assertEquals(40, clock.sleeps.size)
+    }
+
+    @Test
     fun interruptionReturnsDispatchedUnconfirmedAndRestoresFlag() {
         val result = awaitUnlockConfirmation(
             lockedProvider = { true },
