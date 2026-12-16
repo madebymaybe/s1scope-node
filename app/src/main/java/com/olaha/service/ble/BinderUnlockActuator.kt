@@ -1,0 +1,590 @@
+package com.olaha.service.ble
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.Parcel
+import android.util.Log
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Phase-2 actuator: sends the vehicle-unlock command to the stock VDP
+ * commander service over binder, replicating the parcel format of the
+ * known-good client exactly (verified on device; do not add writes):
+ *
+ * ```
+ * data.writeInterfaceToken("com.olaelectric.vehicleinterface.ICommanderService")
+ * data.writeInt(1)                          // meaning unknown; replicated verbatim
+ * data.writeInt(commandOrdinal)             // 1 = unlock, 2 = lock
+ * commanderBinder.transact(5, data, reply, 0)
+ * reply.readException()
+ * ```
+ *
+ * Binding path (also verified on device by the removed `VdpBinderProbe`):
+ * bind [VEHICLE_PARSER_COMPONENT] (`IVehicleService` descriptor), then
+ * transaction 2 on that binder with the `IVehicleService` interface token
+ * returns the commander binder (`ICommanderService` descriptor).
+ *
+ * Confirmation: after a successful transaction 5, [lockedProvider] is
+ * polled (see [awaitUnlockConfirmation]) for the `0x144` lock-state
+ * transition (`locked == false` via `StateStore`). Observed unlock is
+ * [UnlockActuatorResult.CONFIRMED]; no transition within the window is
+ * [UnlockActuatorResult.DISPATCHED_UNCONFIRMED]. Any bind/lookup/transact
+ * failure is [UnlockActuatorResult.FAILED] and recorded in [lastError]
+ * (exception type/message only, never parcel contents).
+ *
+ * Threading: [requestUnlock] BLOCKS the calling thread — first on a bind
+ * latch (up to [CONNECT_TIMEOUT_MS], allowing for a cold vehicle-parser
+ * service), then for up to [UnlockConfirmationPoll.TIMEOUT_MS] polling
+ * lock state. It must therefore never be called on the Android main
+ * thread; `BleUnlockController` calls it from its dedicated handler
+ * thread, which is acceptable. `bindService` itself is posted to the main
+ * looper via [mainHandler] (service-connection callbacks are delivered
+ * there), while the latch wait happens on the calling (handler) thread,
+ * following the proven probe pattern.
+ *
+ * Only the unlock ordinal is ever sent by [requestUnlock]; the lock
+ * ordinal is recorded ([COMMAND_ORDINAL_LOCK]) for documentation/future
+ * use and is never written here. No CAN frames are written by this class —
+ * actuation is binder-only, through the stock commander service.
+ */
+class BinderUnlockActuator(
+    context: Context,
+    private val lockedProvider: () -> Boolean?,
+    private val mainHandler: Handler = Handler(Looper.getMainLooper())
+) : VehicleUnlockActuator {
+
+    private val appContext: Context = context.applicationContext
+
+    /** Serializes whole unlock requests (bind + dispatch + confirmation). */
+    private val requestLock = Any()
+
+    /** Guards short binding-state mutations only; never held across waits. */
+    private val stateLock = Any()
+
+    @Volatile private var commanderBinder: IBinder? = null
+    @Volatile private var vehicleBinder: IBinder? = null
+    @Volatile private var boundConnection: ServiceConnection? = null
+    @Volatile private var lastErrorValue: String? = null
+
+    /**
+     * Binder-death recipients. They only clear volatile cached binders (no
+     * lock acquisition), so they are safe to run on binder threads while a
+     * request is in flight; the next request lazily rebinds.
+     */
+    private val commanderDeathRecipient = IBinder.DeathRecipient {
+        commanderBinder = null
+        Log.w(TAG, "commander binder died; cache cleared, next request will rebind")
+    }
+
+    private val vehicleDeathRecipient = IBinder.DeathRecipient {
+        vehicleBinder = null
+        commanderBinder = null
+        Log.w(TAG, "vehicle service binder died; cache cleared, next request will rebind")
+    }
+
+    override fun lastError(): String? = lastErrorValue
+
+    override fun requestUnlock(source: UnlockSource, nowMs: Long): UnlockActuatorResult {
+        // Defensive guard: the latch wait below needs the main looper free to
+        // deliver the bind, and blocking the main thread would ANR. The
+        // controller calls us from its dedicated handler thread.
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            recordError(
+                "BinderUnlockActuator.requestUnlock called on the main thread; " +
+                    "refusing blocking bind wait"
+            )
+            return UnlockActuatorResult.FAILED
+        }
+        val result = try {
+            synchronized(requestLock) {
+                val commander = ensureConnected()
+                if (commander == null) {
+                    UnlockActuatorResult.FAILED
+                } else if (!dispatchUnlockCommand(commander, source)) {
+                    UnlockActuatorResult.FAILED
+                } else {
+                    // Successful transact: clear any stale failure, then poll
+                    // lock state outside all binder locks.
+                    lastErrorValue = null
+                    try {
+                        awaitUnlockConfirmation(lockedProvider)
+                    } catch (error: Exception) {
+                        // Confirmation sampling failed after a successful
+                        // dispatch; the command may still take effect.
+                        Log.w(
+                            TAG,
+                            "lock-state confirmation sampling failed " +
+                                "type=${error.javaClass.name} message=${error.message}"
+                        )
+                        UnlockActuatorResult.DISPATCHED_UNCONFIRMED
+                    }
+                }
+            }
+        } catch (error: Exception) {
+            // Last-resort guard (e.g. Parcel.obtain): any exception -> FAILED.
+            // The controller also catches, but the actuator contract is to
+            // report, never throw, binder failures.
+            recordError(
+                "unlock request failed type=${error.javaClass.name} " +
+                    "message=${error.message}"
+            )
+            UnlockActuatorResult.FAILED
+        }
+        // awaitUnlockConfirmation restores the interrupt flag on interrupt;
+        // consume it here so the caller's looper thread is not left
+        // permanently interrupted.
+        if (Thread.currentThread().isInterrupted) {
+            Thread.interrupted()
+            Log.w(TAG, "unlock confirmation polling was interrupted; flag cleared")
+        }
+        Log.i(
+            TAG,
+            "BLE unlock actuator result: source=$source result=$result atMs=$nowMs"
+        )
+        return result
+    }
+
+    /**
+     * Unbinds the vehicle-parser service (guarded; never throws). Safe to
+     * call while a request is in flight — the in-flight request notices its
+     * connection is no longer current and fails cleanly. The next request
+     * lazily rebinds, so controller stop/start cycles keep working.
+     */
+    override fun close() {
+        val connection: ServiceConnection?
+        val vehicle: IBinder?
+        val commander: IBinder?
+        synchronized(stateLock) {
+            connection = boundConnection
+            vehicle = vehicleBinder
+            commander = commanderBinder
+            boundConnection = null
+            vehicleBinder = null
+            commanderBinder = null
+        }
+        safeUnlinkToDeath(commander, commanderDeathRecipient)
+        safeUnlinkToDeath(vehicle, vehicleDeathRecipient)
+        unbindConnection(connection)
+        Log.i(TAG, "BinderUnlockActuator closed (unbound); next request will rebind")
+    }
+
+    /**
+     * Returns a live commander binder, binding (and looking the commander
+     * up via transaction 2) if necessary. Waits on the calling thread for
+     * the main-delivered connection callback. Returns null on any failure
+     * (recorded in [lastErrorValue]); never throws for binder failures.
+     */
+    private fun ensureConnected(timeoutMs: Long = CONNECT_TIMEOUT_MS): IBinder? {
+        // Fast path: cached commander still alive.
+        var staleConnection: ServiceConnection? = null
+        var staleVehicle: IBinder? = null
+        var staleCommander: IBinder? = null
+        synchronized(stateLock) {
+            val cached = commanderBinder
+            if (cached != null && cached.isBinderAlive) {
+                lastErrorValue = null
+                return cached
+            }
+            // Dead/absent cache: capture any stale binding for cleanup.
+            staleCommander = cached
+            staleVehicle = vehicleBinder
+            staleConnection = boundConnection
+            commanderBinder = null
+            vehicleBinder = null
+            boundConnection = null
+        }
+        if (staleConnection != null) {
+            safeUnlinkToDeath(staleCommander, commanderDeathRecipient)
+            safeUnlinkToDeath(staleVehicle, vehicleDeathRecipient)
+            unbindConnection(staleConnection)
+        }
+
+        val pending = PendingBind()
+        pending.connection = object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+                Log.i(
+                    TAG,
+                    "onServiceConnected component=${name?.flattenToString()} " +
+                        "binderNonNull=${binder != null} " +
+                        "interfaceDescriptor=${safeInterfaceDescriptor(binder)}"
+                )
+                if (binder == null) {
+                    pending.failure.compareAndSet(null, "onServiceConnected with null binder")
+                } else {
+                    pending.vehicleBinder.set(binder)
+                    // Only publish to the shared cache if this connection is
+                    // still the current one (a close() may have raced us).
+                    if (boundConnection === pending.connection) {
+                        vehicleBinder = binder
+                    }
+                }
+                pending.latch.countDown()
+            }
+
+            override fun onServiceDisconnected(name: ComponentName?) {
+                Log.w(TAG, "onServiceDisconnected component=${name?.flattenToString()}")
+                pending.failure.compareAndSet(null, "onServiceDisconnected")
+                if (boundConnection === pending.connection) {
+                    commanderBinder = null
+                    vehicleBinder = null
+                }
+                pending.latch.countDown()
+            }
+
+            override fun onBindingDied(name: ComponentName?) {
+                Log.w(TAG, "onBindingDied component=${name?.flattenToString()}")
+                pending.failure.compareAndSet(null, "onBindingDied")
+                if (boundConnection === pending.connection) {
+                    commanderBinder = null
+                    vehicleBinder = null
+                }
+                pending.latch.countDown()
+            }
+
+            override fun onNullBinding(name: ComponentName?) {
+                Log.w(TAG, "onNullBinding component=${name?.flattenToString()}")
+                pending.failure.compareAndSet(null, "onNullBinding")
+                if (boundConnection === pending.connection) {
+                    commanderBinder = null
+                    vehicleBinder = null
+                }
+                pending.latch.countDown()
+            }
+        }
+        synchronized(stateLock) {
+            boundConnection = pending.connection
+        }
+
+        // Bind on the main looper (callbacks are delivered there); the latch
+        // wait below blocks this (non-main) calling thread.
+        var posted = false
+        try {
+            posted = mainHandler.post {
+                val accepted = try {
+                    appContext.bindService(
+                        Intent().setComponent(VEHICLE_PARSER_COMPONENT),
+                        pending.connection,
+                        Context.BIND_AUTO_CREATE
+                    )
+                } catch (error: Exception) {
+                    pending.failure.compareAndSet(
+                        null,
+                        "bindService threw type=${error.javaClass.name} message=${error.message}"
+                    )
+                    pending.latch.countDown()
+                    false
+                }
+                Log.i(TAG, "bindService result=$accepted")
+                if (!accepted && pending.vehicleBinder.get() == null) {
+                    pending.failure.compareAndSet(null, "bindService returned false")
+                    pending.latch.countDown()
+                }
+            }
+        } catch (error: Exception) {
+            pending.failure.compareAndSet(
+                null,
+                "posting bindService threw type=${error.javaClass.name} message=${error.message}"
+            )
+            pending.latch.countDown()
+        }
+        if (!posted) {
+            pending.failure.compareAndSet(null, "could not post bindService to main looper")
+            pending.latch.countDown()
+        }
+
+        val connectedInTime = try {
+            pending.latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (error: InterruptedException) {
+            Thread.currentThread().interrupt()
+            recordError(
+                "interrupted while waiting for vehicle service bind " +
+                    "(timeoutMs=$timeoutMs)"
+            )
+            cleanupBinding(pending.connection, pending.vehicleBinder.get(), null)
+            return null
+        }
+        if (!connectedInTime) {
+            recordError(
+                "timeout after ${timeoutMs}ms waiting for vehicle service bind " +
+                    "(failure=${pending.failure.get()})"
+            )
+            cleanupBinding(pending.connection, pending.vehicleBinder.get(), null)
+            return null
+        }
+
+        val failure = pending.failure.get()
+        val vehicle = pending.vehicleBinder.get()
+        if (failure != null || vehicle == null) {
+            recordError(
+                "vehicle service bind failed (failure=$failure " +
+                    "binderNonNull=${vehicle != null})"
+            )
+            cleanupBinding(pending.connection, vehicle, null)
+            return null
+        }
+        if (!isStillCurrent(pending.connection)) {
+            recordError("vehicle service binding closed while connecting")
+            cleanupBinding(pending.connection, vehicle, null)
+            return null
+        }
+
+        try {
+            vehicle.linkToDeath(vehicleDeathRecipient, 0)
+        } catch (error: Exception) {
+            recordError(
+                "linkToDeath(vehicle) failed type=${error.javaClass.name} " +
+                    "message=${error.message}"
+            )
+            cleanupBinding(pending.connection, vehicle, null)
+            return null
+        }
+
+        val commander = lookupCommanderBinder(vehicle)
+        if (commander == null) {
+            // lookupCommanderBinder already recorded the reason.
+            cleanupBinding(pending.connection, vehicle, null)
+            return null
+        }
+
+        try {
+            commander.linkToDeath(commanderDeathRecipient, 0)
+        } catch (error: Exception) {
+            recordError(
+                "linkToDeath(commander) failed type=${error.javaClass.name} " +
+                    "message=${error.message}"
+            )
+            cleanupBinding(pending.connection, vehicle, commander)
+            return null
+        }
+
+        val stored = synchronized(stateLock) {
+            if (boundConnection === pending.connection) {
+                commanderBinder = commander
+                lastErrorValue = null
+                true
+            } else {
+                false
+            }
+        }
+        if (!stored) {
+            recordError("vehicle service binding closed during commander lookup")
+            cleanupBinding(pending.connection, vehicle, commander)
+            return null
+        }
+
+        Log.i(
+            TAG,
+            "commander binder ready: interfaceDescriptor=${safeInterfaceDescriptor(commander)}"
+        )
+        return commander
+    }
+
+    /**
+     * Transaction 2 on the vehicle-service binder: returns the commander
+     * binder. Parcel format mirrors the proven probe exactly. Returns null
+     * (with [lastErrorValue] set) on any failure; never throws.
+     */
+    private fun lookupCommanderBinder(vehicleBinder: IBinder): IBinder? {
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
+        try {
+            data.writeInterfaceToken(IVEHICLE_SERVICE_DESCRIPTOR)
+            val transactResult = vehicleBinder.transact(
+                TRANSACTION_GET_COMMANDER_SERVICE_BINDER, data, reply, 0
+            )
+            if (!transactResult) {
+                recordError("commander lookup failed: transact(tx2) returned false")
+                return null
+            }
+            reply.readException()
+            val commander = reply.readStrongBinder()
+            if (commander == null) {
+                recordError("commander lookup failed: tx2 returned a null commander binder")
+                return null
+            }
+            Log.i(
+                TAG,
+                "getCommanderServiceBinder tx=$TRANSACTION_GET_COMMANDER_SERVICE_BINDER " +
+                    "commanderInterfaceDescriptor=${safeInterfaceDescriptor(commander)}"
+            )
+            return commander
+        } catch (error: Exception) {
+            recordError(
+                "commander lookup failed type=${error.javaClass.name} " +
+                    "message=${error.message}"
+            )
+            return null
+        } finally {
+            recycleQuietly(data)
+            recycleQuietly(reply)
+        }
+    }
+
+    /**
+     * Transaction 5 (`sendCloudCommandToScooter`) on the commander binder
+     * with the unlock ordinal. Parcel format replicates the known-good
+     * client verbatim — no extra writes. Returns false (with
+     * [lastErrorValue] set) on any failure; never throws.
+     */
+    private fun dispatchUnlockCommand(commanderBinder: IBinder, source: UnlockSource): Boolean {
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
+        try {
+            data.writeInterfaceToken(ICOMMANDER_SERVICE_DESCRIPTOR)
+            data.writeInt(FIRST_WRITE_INT)
+            data.writeInt(COMMAND_ORDINAL_UNLOCK)
+            val transactResult = commanderBinder.transact(
+                TRANSACTION_SEND_CLOUD_COMMAND_TO_SCOOTER, data, reply, 0
+            )
+            if (!transactResult) {
+                recordError("unlock command failed: transact(tx5) returned false")
+                return false
+            }
+            reply.readException()
+            Log.i(
+                TAG,
+                "unlock command dispatched via tx$TRANSACTION_SEND_CLOUD_COMMAND_TO_SCOOTER " +
+                    "ordinal=$COMMAND_ORDINAL_UNLOCK source=$source (awaiting confirmation)"
+            )
+            return true
+        } catch (error: Exception) {
+            recordError(
+                "unlock command failed type=${error.javaClass.name} " +
+                    "message=${error.message}"
+            )
+            return false
+        } finally {
+            recycleQuietly(data)
+            recycleQuietly(reply)
+        }
+    }
+
+    private fun isStillCurrent(connection: ServiceConnection): Boolean =
+        synchronized(stateLock) { boundConnection === connection }
+
+    /**
+     * Clears [connection] (if still current) plus the given binders, unlinks
+     * their death recipients and unbinds. Guarded throughout; never throws.
+     */
+    private fun cleanupBinding(
+        connection: ServiceConnection,
+        vehicle: IBinder?,
+        commander: IBinder?
+    ) {
+        synchronized(stateLock) {
+            if (boundConnection === connection) boundConnection = null
+            if (commanderBinder === commander) commanderBinder = null
+            if (vehicleBinder === vehicle) vehicleBinder = null
+        }
+        safeUnlinkToDeath(commander, commanderDeathRecipient)
+        safeUnlinkToDeath(vehicle, vehicleDeathRecipient)
+        unbindConnection(connection)
+    }
+
+    private fun unbindConnection(connection: ServiceConnection?) {
+        if (connection == null) return
+        try {
+            appContext.unbindService(connection)
+        } catch (error: Exception) {
+            // IllegalArgumentException when not registered (e.g. close()
+            // racing a not-yet-posted bind) is expected and harmless.
+            Log.w(
+                TAG,
+                "unbindService failed type=${error.javaClass.name} message=${error.message}"
+            )
+        }
+    }
+
+    private fun safeUnlinkToDeath(binder: IBinder?, recipient: IBinder.DeathRecipient) {
+        if (binder == null) return
+        try {
+            binder.unlinkToDeath(recipient, 0)
+        } catch (error: Exception) {
+            Log.w(
+                TAG,
+                "unlinkToDeath failed type=${error.javaClass.name} message=${error.message}"
+            )
+        }
+    }
+
+    private fun safeInterfaceDescriptor(binder: IBinder?): String {
+        if (binder == null) return "<null-binder>"
+        return try {
+            binder.interfaceDescriptor ?: "<null>"
+        } catch (error: Exception) {
+            "<error ${error.javaClass.name}: ${error.message}>"
+        }
+    }
+
+    private fun recycleQuietly(parcel: Parcel) {
+        try {
+            parcel.recycle()
+        } catch (_: Exception) {
+            // Already reporting the binder outcome; recycling must not throw.
+        }
+    }
+
+    private fun recordError(message: String) {
+        lastErrorValue = message
+        Log.w(TAG, message)
+    }
+
+    /** One in-flight bind attempt: latch plus callback outcomes. */
+    private class PendingBind {
+        val latch = CountDownLatch(1)
+        val vehicleBinder = AtomicReference<IBinder?>(null)
+        val failure = AtomicReference<String?>(null)
+        lateinit var connection: ServiceConnection
+    }
+
+    companion object {
+        const val TAG = "BinderUnlock"
+
+        /** Stock vehicle-parser service (HVDP) component, verified on device. */
+        val VEHICLE_PARSER_COMPONENT: ComponentName = ComponentName(
+            "com.olaelectric.vehicleparser",
+            "com.olaelectric.vehicleparser.services.VehicleParserService"
+        )
+
+        /** `IVehicleService` descriptor (vehicle-service binder + tx2 token). */
+        const val IVEHICLE_SERVICE_DESCRIPTOR =
+            "com.olaelectric.vehicleinterface.IVehicleService"
+
+        /** `ICommanderService` descriptor (commander binder + tx5 token). */
+        const val ICOMMANDER_SERVICE_DESCRIPTOR =
+            "com.olaelectric.vehicleinterface.ICommanderService"
+
+        /** `getCommanderServiceBinder` transaction on `IVehicleService`. */
+        const val TRANSACTION_GET_COMMANDER_SERVICE_BINDER = 2
+
+        /** `sendCloudCommandToScooter` transaction on `ICommanderService`. */
+        const val TRANSACTION_SEND_CLOUD_COMMAND_TO_SCOOTER = 5
+
+        /**
+         * First `writeInt` of the commander command parcel. Its meaning is
+         * unknown; replicated verbatim from the known-good client. Do not
+         * change without on-device evidence.
+         */
+        const val FIRST_WRITE_INT = 1
+
+        /** Command ordinals (second `writeInt`): unlock. */
+        const val COMMAND_ORDINAL_UNLOCK = 1
+
+        /** Command ordinals (second `writeInt`): lock. Recorded for
+         *  completeness; never sent by this unlock-only actuator. */
+        const val COMMAND_ORDINAL_LOCK = 2
+
+        /**
+         * Bind wait on first (re)connect. Generous because the first bind
+         * may cold-start the vehicle-parser service.
+         */
+        const val CONNECT_TIMEOUT_MS = 15_000L
+    }
+}

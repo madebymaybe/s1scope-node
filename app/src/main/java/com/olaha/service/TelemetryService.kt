@@ -119,15 +119,6 @@ class TelemetryService : Service() {
         scope.launch { collectCan() }
         startCompanion()
         startBleUnlock()
-        // TEMPORARY DEBUG: VDP binder probe (remove after Phase-2 binder
-        // work). Bind + commander-binder lookup only, then unbind; it
-        // never sends any command. Contained like the BLE/companion
-        // starts above so any failure cannot affect telemetry.
-        try {
-            VdpBinderProbe.probe(this, scope)
-        } catch (error: Exception) {
-            Log.w(TAG, "TEMPORARY DEBUG VDP binder probe failed to start; telemetry continues", error)
-        }
         // Read-only GPS. It retries in the background, so a permission granted
         // after the service started is picked up without a restart. A fix also
         // republishes the snapshot, so location is sampled even while the
@@ -405,7 +396,9 @@ class TelemetryService : Service() {
     fun companionLocalSyncStatus(): LocalSyncStatus? = companionLocalSync?.status()
 
     /**
-     * Starts the experimental BLE unlock controller (log-only actuation).
+     * Starts the experimental BLE unlock controller (Phase-2 binder
+     * actuation via the stock vehicle-parser commander service, after
+     * authentication and the unchanged safety interlocks).
      * Fully contained like [startCompanion]: any failure is logged and
      * telemetry continues. Independent of the companion pipeline — the
      * controller runs whether or not companion sampling/sync is enabled. It

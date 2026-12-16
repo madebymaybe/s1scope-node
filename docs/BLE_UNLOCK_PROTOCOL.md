@@ -1,15 +1,18 @@
-# BLE unlock protocol (scooter side, log-only phase)
+# BLE unlock protocol (scooter side, Phase 2: binder actuation)
 
 Experimental scooter-side implementation of BLE unlock for the Ola HA
-telemetry app (`com.olaha.telemetry`). **Phase 1 is log-only:** requests are
-authenticated, passed through safety interlocks and rate limiting, and
-logged — but the vehicle is **not** unlocked, because no CAN actuation is
-wired yet. This document describes the wire protocol, the scooter-side
-state machines, the security model, and what Phase 2 still has to confirm.
+telemetry app (`com.olaha.telemetry`). **Phase 2 actuates for real:**
+requests are authenticated, passed through the safety interlocks and rate
+limiting (unchanged from Phase 1), and — only when everything passes — an
+unlock command is sent to the stock vehicle-parser (VDP) commander service
+over binder (see [Phase 2 — binder actuation](#phase-2--binder-actuation)).
+The Phase-1 log-only actuator (`LogOnlyUnlockActuator`) has been removed;
+there is no log-only mode any more. This document describes the wire
+protocol, the scooter-side state machines, the security model, and the
+Phase-2 binder path.
 
 Two independent behaviours mirror the OEM app. Both are **off by default**
-and can be enabled separately in MainActivity ("BLE unlock (experimental —
-log only)"):
+and can be enabled separately in MainActivity ("BLE unlock (experimental)"):
 
 1. **Connection unlock** — the phone connects over GATT, authenticates with
    a challenge–response proof, then requests unlock.
@@ -134,12 +137,20 @@ in the status characteristic (read + notify on change):
 | Code | Meaning |
 |---:|---|
 | 0 | Idle (no request evaluated yet this run) |
-| 1 | Accepted — actuator accepted (Phase 2; log-only actuator returns 5, so 1 is not produced in Phase 1) |
+| 1 | Accepted — the unlock command was dispatched successfully: actuator `CONFIRMED` (the `0x144` transition to unlocked was observed) **or** `DISPATCHED_UNCONFIRMED` (transaction succeeded, no transition observed within 8 s) both map here |
 | 2 | Authentication failed (bad/missing/stale proof or nonce) |
 | 3 | Denied by interlock (`DISABLED`, `NO_SECRET`, `ALREADY_UNLOCKED`, `NOT_LOCKED_KNOWN`, `MOVING_OR_SPEED_UNKNOWN`, `VEHICLE_NOT_PARKED`, `STALE_CAN`) |
 | 4 | Rate limited or locked out (`RATE_LIMITED`, `LOCKED_OUT`) |
-| 5 | Actuator did not accept (Phase 1: `NOT_IMPLEMENTED`; Phase 2 failures map here too) |
+| 5 | Actuator `NOT_IMPLEMENTED`. Retained for compatibility only — the Phase-2 binder actuator never returns it, so the default build does not emit 5 |
 | 6 | Malformed payload (not exactly `0x01 ‖ 32-byte proof`) |
+| 7 | Vehicle command failed — actuator `FAILED`: bind timeout/failure, commander lookup (tx2) failure, or command transaction (tx5) failure/exception. The specific reason (exception type/message only) is recorded in the controller's `lastError` status |
+
+Phase 2 therefore emits exactly codes **0, 1, 2, 3, 4, 6 and 7** in the
+default configuration (5 only if a non-binder actuator were ever plugged
+in). Code 8 is **not** used/needed: `CONFIRMED` and
+`DISPATCHED_UNCONFIRMED` deliberately share code 1 (the command was
+accepted and dispatched either way); the distinction is recorded in the
+`actuatorResult` field of the request status and in the logs.
 
 Malformed payloads are not counted as authentication failures. Auth
 failures are only counted when a well-formed proof fails verification.
@@ -272,14 +283,15 @@ allowed the request.
   only HMAC outputs (connection proof, proximity token). An observer
   cannot recover the secret from them (HMAC preimage resistance), and each
   proof is bound to a fresh single-use nonce (connection) or a monotonic
-  counter (proximity). BLE pairing/encryption is therefore not required in
-  Phase 1. (This does not make the *presence* of advertisements or device
+  counter (proximity). BLE pairing/encryption is therefore not required.
+  (This does not make the *presence* of advertisements or device
   addresses private — see residual risks.)
 - **Brute force.** Connection proof is a full 256-bit HMAC over a 256-bit
   nonce; proximity token is a truncated 96-bit HMAC over a known counter.
   Online guessing is infeasible; the 5-failure lockout is defence-in-depth
   and anti-spam, not the primary barrier.
-- **Residual proximity risks (accepted for Phase 1, revisit at Phase 2):**
+- **Residual proximity risks (accepted; unchanged by Phase 2 — the same
+  dwell + interlock path now actuates):**
   - *Relay / first-seen replay.* An attacker who captures a
     not-yet-seen advertisement can replay it (possibly amplified) before
     the legitimate phone's next advertisement advances the counter. RSSI
@@ -292,8 +304,11 @@ allowed the request.
     the phone must never reuse counter values.
   - *Availability.* An attacker flooding spoofed advertisements with newer
     counters but bad tokens can drive the scooter into lockout (60 s
-    cycles), and a strong nearby transmitter can fake RSSI. Phase 1 is
-    log-only; proximity actuation in Phase 2 should re-review this.
+    cycles), and a strong nearby transmitter can fake RSSI. Phase 2
+    includes this in its design review: proximity actuation goes through
+    the identical dwell gate, `UnlockGate` interlocks and 5 s rate limit
+    as connection unlock, and the residual risks above remain accepted
+    (they should be re-reviewed before any wider rollout).
 - **Fail-closed posture.** Everything denies by default: toggles off, no
   secret, unknown/stale/moving state, invalid/stale tokens, missing
   permissions, absent adapter — all recorded in status, never crashes.
@@ -316,45 +331,118 @@ allowed the request.
   are present. `SecurityException` (missing `BLUETOOTH_SCAN`, or
   `ACCESS_FINE_LOCATION` on API 29–30) is recorded, not fatal.
 - Callbacks never block binder threads: all processing is posted to a
-  main-looper handler.
+  dedicated `OlaBleUnlock` handler thread (**not** the main looper).
+  Phase-2 actuation blocks that thread (bind latch + confirmation poll);
+  that is acceptable there, and the main thread is never blocked. The
+  actuator posts `bindService` to the main looper itself and waits on the
+  handler thread.
 - `start()`/`stop()`/`restart()` are idempotent; stop closes the GATT
   server, stops advertising/scanning, drops pending nonces, subscriptions
-  and the cached secret bytes.
+  and the cached secret bytes, and unbinds the vehicle-parser service
+  (guarded). The handler thread lives for the controller's lifetime.
 
-## Phase 2 — CAN actuation TODO
+## Phase 2 — binder actuation
 
-Swap `LogOnlyUnlockActuator` for a real `VehicleUnlockActuator`. Before
-writing any CAN frame, confirm on the bench/vehicle:
+`BinderUnlockActuator` (default-constructed by `BleUnlockController`)
+replaces the removed log-only actuator. It actuates **binder-only**
+through the stock commander service — no CAN frames are written by this
+app, no `wifican.proto` change was made, and the earlier CAN-actuation
+TODOs (`0x690` semantics, `WriteCanFrame`) are superseded by this path.
 
-1. **CAN id `0x690` (`SOM_BLEto_BCM`) semantics** — the CommandType byte and
-   Data payload layout for an unlock request, including any counter,
-   checksum or "auth success" precondition the BCM expects.
-2. **`WriteCanFrame` format from the Axiom wifican proto** — frame id,
-   payload length, byte order, transport/session requirements. The
-   scooter's current `wifican.proto` is intentionally read-only and omits
-   this RPC; adding writes is a separate, reviewed change.
-3. **Confirmation via `0x144`** — the vehicle actually unlocked
-   (`Vehicle_state_BCM_ULock`: 3.0 = locked, 1.0 = unlocked), plus timeout
-   and failure behaviour when it does not transition. Decide whether
-   result code 1 requires observed `0x144` transition or merely a
-   successful write.
+**Binder path (verified on device beforehand):**
 
-Also re-review at Phase 2: proximity relay risk (above) before enabling
-actuation from advertisements, and whether BLE link encryption/pairing
+| Step | Detail |
+|---|---|
+| Component | `ComponentName("com.olaelectric.vehicleparser", "com.olaelectric.vehicleparser.services.VehicleParserService")`, bound with `BIND_AUTO_CREATE` via the application context |
+| Vehicle binder descriptor | `com.olaelectric.vehicleinterface.IVehicleService` |
+| Commander lookup | Transaction **2** on the vehicle binder, interface token `com.olaelectric.vehicleinterface.IVehicleService`, no further writes; returns the commander binder (`readStrongBinder()`) |
+| Commander descriptor/token | `com.olaelectric.vehicleinterface.ICommanderService` |
+| Command | Transaction **5** (`sendCloudCommandToScooter`, per AIDL Stub constants) on the commander binder |
+
+**Command parcel — replicated exactly from the known-good client; do not
+add writes:**
+
+```
+data.writeInterfaceToken("com.olaelectric.vehicleinterface.ICommanderService")
+data.writeInt(1)                 # meaning unknown; replicated verbatim
+data.writeInt(commandOrdinal)    # 1 = vehicle unlock, 2 = vehicle lock
+commanderBinder.transact(5, data, reply, 0)
+reply.readException()
+```
+
+Only ordinal **1 (unlock)** is ever sent by this feature; ordinal 2
+(lock) exists in the referenced client code but is never written here.
+Both parcels are recycled in `finally`. Failures (bind timeout/failure,
+tx2 lookup failure, tx5 returning false or throwing) map to actuator
+`FAILED` → result code **7**, with the reason (exception type/message
+only, never parcel contents) recorded in the controller's `lastError`.
+
+**Confirmation.** After a successful tx5, the actuator polls the injected
+lock-state provider — the same `StateStore.locked` snapshot the
+controller uses for interlocks, i. e. the `0x144` frame's
+`Vehicle_state_BCM_ULock` (3.0 = locked → `true`, 1.0 = unlocked → `false`)
+— immediately, then every **250 ms** up to **8 s**:
+
+- `locked == false` → `CONFIRMED` → result code **1**.
+- Still `true` (or unknown/`null`) at the deadline →
+  `DISPATCHED_UNCONFIRMED` → result code **1** as well (the command was
+  dispatched without error; only the observation is missing). Code 8 is
+  deliberately not introduced for this distinction — state exactly: the
+  emitted codes are 0, 1, 2, 3, 4, 6, 7 (see result-code table).
+
+**Binding lifecycle.** The commander binder is cached (`@Volatile`) and
+both binders get death recipients that clear the cache, so binder death
+mid-session just makes the next request rebind lazily. The bind wait is
+**15 s** (first bind may cold-start the service), performed with a
+`CountDownLatch`: `bindService` is posted to a main-looper `Handler` and
+the caller thread waits. `BleUnlockController.stop()` unbinds (guarded
+`try/catch`, recorded in `lastError` on failure, never thrown). The
+temporary `VdpBinderProbe`, whose binding pattern this reuses, has been
+removed.
+
+**Threading.** `requestUnlock` blocks for up to ~15 s (bind) + ~8 s
+(confirmation). It is called from the controller's dedicated handler
+thread, where that blocking is acceptable; it must not be called on the
+Android main thread (the actuator refuses with `FAILED` if it detects the
+main thread). The actuator serializes requests internally.
+
+**Safety interlocks: unchanged.** Actuation still happens only after
+authentication succeeds and `UnlockGate` allows the request (toggle on,
+secret provisioned, no lockout/rate-limit, fresh CAN, known-locked,
+exactly 0.0 km/h, parked when state known — see
+[Interlock gate](#interlock-gate-unlockgate)). The actuator performs no
+interlock checks of its own. Also re-review before any wider rollout:
+proximity relay risk (above), and whether BLE link encryption/pairing
 should be required for the connection path.
 
 ## Pending on-device checks
 
-Nothing BLE has been exercised on the scooter head unit yet (the scooter
-was off-LAN when this was implemented; verification was compile + JVM unit
-tests only). Before trusting Phase 1 behaviour, check on the real head
-unit:
+The binder path (bind + tx2 commander lookup) was verified on device by
+the former probe, but nothing BLE has been exercised on the scooter head
+unit yet, and transaction 5 has never been sent by this app. Before
+trusting Phase-2 behaviour, first-actuation test (vehicle **parked,
+stationary, locked, in sight**, toggles enabled, secret provisioned):
+
+1. Capture logcat for tags `BinderUnlock` and `OlaBleUnlock` (and keep the
+   read-only `CanCapture` running to record the `0x144` transition).
+2. Make **one** authenticated connection-unlock request from the phone.
+3. Expect: `BinderUnlock` logs the bind, commander lookup (tx2) and
+   dispatch (tx5, ordinal 1); the vehicle unlocks; the phone gets result
+   code **1** with `actuatorResult=CONFIRMED` in the BLE status (or
+   `DISPATCHED_UNCONFIRMED` — still code 1 — if the `0x144` sample was
+   slow/stale). A bind/lookup/command failure must instead give code
+   **7** with the reason in `lastError`, and the vehicle must stay locked.
+4. Only then repeat (re-lock with the OEM app/fob between attempts) and
+   exercise the proximity path.
+
+Other pending checks on the real head unit:
 
 - [ ] Bluetooth adapter present/enabled; capabilities probe values
       (advertiser support, multiple advertisements, LE 2M/coded/extended).
 - [ ] GATT server opens and the service advertises; a phone can connect,
-      read the challenge, and write a proof (expect result 5 log-only on a
-      parked, locked, stationary vehicle; denial codes otherwise).
+      read the challenge, and write a proof (on a parked, locked,
+      stationary vehicle expect result 1 per the first-actuation test
+      above; denial codes otherwise).
 - [ ] Simultaneous advertising (our GATT service) **and** scanning (phone
       proximity advertisements) on this chipset — some controllers/old
       stacks cannot do both reliably.

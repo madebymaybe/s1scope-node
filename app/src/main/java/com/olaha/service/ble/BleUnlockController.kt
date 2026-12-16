@@ -22,7 +22,7 @@ import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.os.Build
 import android.os.Handler
-import android.os.Looper
+import android.os.HandlerThread
 import android.os.ParcelUuid
 import android.util.Log
 import java.nio.ByteBuffer
@@ -104,33 +104,56 @@ data class BleUnlockStatus(
 )
 
 /**
- * Android glue for the experimental BLE unlock feature (log-only phase).
+ * Android glue for the experimental BLE unlock feature (Phase 2: real
+ * binder actuation via [BinderUnlockActuator]).
  *
  * Owns, each behind its own default-off toggle: the connection-unlock GATT
  * server + advertising, and the proximity scanner. Every entry point is
  * contained: failures are recorded in [status] (and logged without secrets,
  * proofs or tokens) and never thrown into `TelemetryService`, so telemetry
- * keeps running whatever Bluetooth does.
+ * keeps running whatever Bluetooth does. Actuator bind/lookup/command
+ * failures surface here as status `lastError` plus result code 7
+ * ([RESULT_VEHICLE_COMMAND_FAILED]); they never crash the controller.
  *
  * Threading: GATT/scan callbacks arrive on binder threads and must not
- * block; they only post work to a main-looper [Handler], which performs
- * parsing, verification, gate evaluation and actuation (all fast, in-memory)
- * and sends GATT responses/notifications from there.
+ * block; they only post work to a dedicated [HandlerThread] (`OlaBleUnlock`),
+ * *not* the main looper. That handler thread performs parsing,
+ * verification, gate evaluation and actuation, and sends GATT
+ * responses/notifications. Blocking in the actuator (bind latch plus up to
+ * 8 s lock-state confirmation polling in [BinderUnlockActuator]) is
+ * acceptable precisely because this is a dedicated thread; the Android
+ * main thread is never blocked. The handler thread lives for the
+ * controller's lifetime (the service owns one controller per process);
+ * [stop] drops pending callbacks but does not quit it, so [restart] can
+ * reuse it.
+ *
+ * Result codes (see [UnlockResultCodes]): actuator
+ * [UnlockActuatorResult.CONFIRMED] /
+ * [UnlockActuatorResult.DISPATCHED_UNCONFIRMED] map to 1 (accepted);
+ * [UnlockActuatorResult.FAILED] to 7 (vehicle command failed);
+ * [UnlockActuatorResult.NOT_IMPLEMENTED] stays 5 (binder actuator never
+ * returns it — compatibility only).
  *
  * Lifecycle: [start]/[stop]/[restart] are idempotent and `@Synchronized`.
  * [start] reloads [BleConfig] from its own prefs, so a restart issued via
  * `TelemetryService.ACTION_RESTART_BLE_UNLOCK` picks up new settings. The
  * [UnlockGate] instance (rate-limit/lockout state) deliberately survives
  * restarts so a settings restart cannot be used to bypass a lockout.
+ * [stop] also closes the actuator (unbinds the vehicle-parser service,
+ * guarded); the next request lazily rebinds.
  */
 class BleUnlockController(
     context: Context,
     private val vehicleSnapshot: () -> BleVehicleSnapshot,
-    private val actuator: VehicleUnlockActuator = LogOnlyUnlockActuator(),
+    private val actuator: VehicleUnlockActuator = BinderUnlockActuator(
+        context = context,
+        lockedProvider = { vehicleSnapshot().locked }
+    ),
     private val clockMs: () -> Long = { System.currentTimeMillis() }
 ) {
     private val appContext: Context = context.applicationContext
-    private val handler = Handler(Looper.getMainLooper())
+    private val handlerThread = HandlerThread("OlaBleUnlock").apply { start() }
+    private val handler = Handler(handlerThread.looper)
     private val gate = UnlockGate()
     private val authenticator = ConnectionAuthenticator()
 
@@ -245,6 +268,13 @@ class BleUnlockController(
         authenticator.clearAllChallenges()
         secretBytesCache?.fill(0)
         secretBytesCache = null
+        try {
+            // Unbind the vehicle-parser service. Guarded: a close failure is
+            // recorded, never thrown into the telemetry service.
+            actuator.close()
+        } catch (error: Exception) {
+            recordError("BLE unlock actuator close failed: ${error.message}")
+        }
         handler.removeCallbacksAndMessages(null)
     }
 
@@ -584,12 +614,30 @@ class BleUnlockController(
             )
             return code
         }
+        var actuatorThrew = false
         val actuatorResult = try {
             actuator.requestUnlock(source, nowMs)
         } catch (error: Exception) {
+            actuatorThrew = true
             recordError("BLE unlock actuator failed: ${error.message}")
             UnlockActuatorResult.FAILED
         }
+        if (actuatorResult == UnlockActuatorResult.FAILED && !actuatorThrew) {
+            // Surface bind/lookup/command failures (recorded by the actuator)
+            // in controller status instead of swallowing them.
+            val reason = actuator.lastError()
+            recordError(
+                if (reason != null) {
+                    "BLE unlock actuator failed: $reason"
+                } else {
+                    "BLE unlock actuator failed"
+                }
+            )
+        }
+        Log.i(
+            TAG,
+            "BLE unlock actuator result: source=$source result=$actuatorResult"
+        )
         val code = resultCodeForActuator(actuatorResult)
         lastResultCode = code
         lastRequest = BleLastRequest(
@@ -609,13 +657,8 @@ class BleUnlockController(
         else -> RESULT_DENIED_INTERLOCK
     }
 
-    private fun resultCodeForActuator(result: UnlockActuatorResult): Int = when (result) {
-        UnlockActuatorResult.ACCEPTED -> RESULT_ACCEPTED_LOG_ONLY
-        // Phase 1 only ever returns NOT_IMPLEMENTED; a Phase-2 FAILED maps to
-        // the same "actuator did not accept" code until codes are revisited.
-        UnlockActuatorResult.NOT_IMPLEMENTED,
-        UnlockActuatorResult.FAILED -> RESULT_ACTUATOR_NOT_IMPLEMENTED
-    }
+    private fun resultCodeForActuator(result: UnlockActuatorResult): Int =
+        UnlockResultCodes.forActuatorResult(result)
 
     @Suppress("DEPRECATION")
     private fun notifyStatus(code: Int, onlyDevice: BluetoothDevice? = null) {
@@ -912,13 +955,16 @@ class BleUnlockController(
         const val COMMAND_PAYLOAD_SIZE = 1 + BleAuth.PROOF_BYTES
         const val PROXIMITY_SERVICE_DATA_BYTES = BleAuth.COUNTER_BYTES + BleAuth.TOKEN_BYTES
 
-        // Status characteristic / write-response result codes.
+        // Status characteristic / write-response result codes. Actuator
+        // outcomes map via UnlockResultCodes (1 accepted, 5 not implemented,
+        // 7 vehicle command failed); see docs/BLE_UNLOCK_PROTOCOL.md.
         const val RESULT_IDLE = 0
-        const val RESULT_ACCEPTED_LOG_ONLY = 1
+        const val RESULT_ACCEPTED = 1
         const val RESULT_AUTH_FAILED = 2
         const val RESULT_DENIED_INTERLOCK = 3
         const val RESULT_RATE_LIMITED_OR_LOCKED_OUT = 4
         const val RESULT_ACTUATOR_NOT_IMPLEMENTED = 5
         const val RESULT_MALFORMED = 6
+        const val RESULT_VEHICLE_COMMAND_FAILED = 7
     }
 }

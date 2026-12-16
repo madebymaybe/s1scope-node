@@ -684,15 +684,16 @@ class MainActivity : Activity() {
         localSyncPort = localSyncPortInput.text.toString()
     )
 
-    // --- BLE unlock (experimental, log-only) ------------------------------
+    // --- BLE unlock (experimental) ------------------------------------------
 
     private fun bleUnlockSection(): LinearLayout {
         val group = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        group.addView(sectionTitle("BLE unlock (experimental — log only)"))
+        group.addView(sectionTitle("BLE unlock (experimental)"))
         group.addView(bodyText(
-            "Requests are authenticated and logged, but the vehicle will NOT unlock yet " +
-                "because CAN actuation is not wired (log-only phase). This proves the " +
-                "phone-to-scooter authentication and safety interlocks without moving the vehicle."
+            "Requests are authenticated and checked against the safety interlocks; only " +
+                "if every check passes is an unlock command sent (through the stock " +
+                "vehicle service) and the vehicle actually unlocks. For first tests keep " +
+                "the vehicle parked, stationary and in sight."
         ))
         group.addView(bodyText(
             "Two independent options, mirroring the OEM app: connection unlock (the phone " +
@@ -817,7 +818,7 @@ class MainActivity : Activity() {
         )
         bleApplyResult.setTextColor(SUCCESS_COLOR)
         bleApplyResult.text = buildString {
-            append("Saved. BLE unlock restarting (log-only; the vehicle will not unlock yet).")
+            append("Saved. BLE unlock restarting.")
             if (permissionsRequested) {
                 append(" Bluetooth permissions requested — grant them for scanning/advertising.")
             }
