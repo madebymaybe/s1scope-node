@@ -45,6 +45,16 @@ data class CompanionConfig(
     /** How long the upload loop waits before re-checking the queue when idle. */
     val syncPollIntervalMs: Long = DEFAULT_SYNC_POLL_INTERVAL_MS,
     /**
+     * Ephemeral live telemetry over the relay stream (CONTRACT_SPEC §3.6):
+     * latest-wins display frames in addition to (never instead of) queued
+     * batch sync. On by default, but only active while [syncEnabled] itself
+     * is on and the relay stream is authenticated/open; frames are never
+     * queued, stored, acknowledged, or allowed to advance any watermark.
+     */
+    val liveTelemetryEnabled: Boolean = true,
+    /** Cadence for live telemetry frames while the relay stream is open. */
+    val liveIntervalMs: Long = DEFAULT_LIVE_INTERVAL_MS,
+    /**
      * **DEV ONLY, VIOLATES ADR-0004.** When true, a relay-forwarded
      * `PhoneStored` cursor is applied to the reclaim watermark without a
      * verified end-to-end authenticator (the authenticator does not exist yet).
@@ -80,6 +90,10 @@ data class CompanionConfig(
         syncPollIntervalMs = syncPollIntervalMs.coerceIn(
             MIN_SYNC_POLL_INTERVAL_MS,
             MAX_SYNC_POLL_INTERVAL_MS
+        ),
+        liveIntervalMs = liveIntervalMs.coerceIn(
+            MIN_LIVE_INTERVAL_MS,
+            MAX_LIVE_INTERVAL_MS
         ),
         localSyncPort = if (localSyncPort in 1..65535) localSyncPort else DEFAULT_LOCAL_SYNC_PORT
     )
@@ -134,6 +148,10 @@ data class CompanionConfig(
         const val MIN_SYNC_POLL_INTERVAL_MS = 250L
         const val MAX_SYNC_POLL_INTERVAL_MS = 60_000L
 
+        const val DEFAULT_LIVE_INTERVAL_MS = 2_000L
+        const val MIN_LIVE_INTERVAL_MS = 500L
+        const val MAX_LIVE_INTERVAL_MS = 30_000L
+
         /** LAN port of the local phone-facing sync server (next to the HA API on 8765). */
         const val DEFAULT_LOCAL_SYNC_PORT = 50052
     }
@@ -182,6 +200,11 @@ class CompanionConfigStore(context: Context) {
             KEY_SYNC_POLL_INTERVAL_MS,
             CompanionConfig.DEFAULT_SYNC_POLL_INTERVAL_MS
         ),
+        liveTelemetryEnabled = prefs.getBoolean(KEY_LIVE_TELEMETRY_ENABLED, true),
+        liveIntervalMs = prefs.getLong(
+            KEY_LIVE_INTERVAL_MS,
+            CompanionConfig.DEFAULT_LIVE_INTERVAL_MS
+        ),
         syncDeleteOnUnverifiedAck = prefs.getBoolean(KEY_SYNC_DELETE_UNVERIFIED, false),
         localSyncEnabled = prefs.getBoolean(KEY_LOCAL_SYNC_ENABLED, false),
         localSyncPort = prefs.getInt(
@@ -208,6 +231,8 @@ class CompanionConfigStore(context: Context) {
             .putInt(KEY_SYNC_BATCH_RECORDS, clean.syncBatchMaxRecords)
             .putLong(KEY_SYNC_BATCH_BYTES, clean.syncBatchMaxBytes)
             .putLong(KEY_SYNC_POLL_INTERVAL_MS, clean.syncPollIntervalMs)
+            .putBoolean(KEY_LIVE_TELEMETRY_ENABLED, clean.liveTelemetryEnabled)
+            .putLong(KEY_LIVE_INTERVAL_MS, clean.liveIntervalMs)
             .putBoolean(KEY_SYNC_DELETE_UNVERIFIED, clean.syncDeleteOnUnverifiedAck)
             .putBoolean(KEY_LOCAL_SYNC_ENABLED, clean.localSyncEnabled)
             .putInt(KEY_LOCAL_SYNC_PORT, clean.localSyncPort)
@@ -249,6 +274,8 @@ class CompanionConfigStore(context: Context) {
         private const val KEY_SYNC_BATCH_RECORDS = "sync_batch_max_records"
         private const val KEY_SYNC_BATCH_BYTES = "sync_batch_max_bytes"
         private const val KEY_SYNC_POLL_INTERVAL_MS = "sync_poll_interval_ms"
+        private const val KEY_LIVE_TELEMETRY_ENABLED = "live_telemetry_enabled"
+        private const val KEY_LIVE_INTERVAL_MS = "live_interval_ms"
         private const val KEY_SYNC_DELETE_UNVERIFIED = "sync_delete_on_unverified_ack"
         private const val KEY_LOCAL_SYNC_ENABLED = "local_sync_enabled"
         private const val KEY_LOCAL_SYNC_PORT = "local_sync_port"

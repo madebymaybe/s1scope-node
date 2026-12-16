@@ -61,7 +61,19 @@ data class SyncStatus(
     val lastAckWallClockMillis: Long? = null,
     val pendingBatchBytes: Int = 0,
     /** True while relay uploads wait for a phone connected to the local server. */
-    val pausedForLocalPhone: Boolean = false
+    val pausedForLocalPhone: Boolean = false,
+    /** Wall-clock `sent_at_unix_ms` of the last live frame handed to the transport. */
+    val lastLiveTelemetryWallClockMillis: Long? = null,
+    /** Live frames handed to the transport. Ephemeral: there is no ack for these. */
+    val liveFramesSent: Long = 0,
+    /**
+     * Live ticks skipped while live telemetry was enabled but the stream was
+     * not yet authenticated, or that failed to build/send. Ticks skipped
+     * because sync/live telemetry is disabled are not counted here.
+     */
+    val liveFramesDropped: Long = 0,
+    /** Last live-publisher error (truncated); never a payload. Cleared on the next send. */
+    val lastLiveError: String? = null
 )
 
 /**
@@ -105,6 +117,11 @@ class Backoff(
  * - Treat `RelayStored` as "stop retransmitting" only. It never deletes queue
  *   records. `PhoneStored` reaches the reclaim watermark only when the ack
  *   verifies; with the authenticator pending it is retained by default.
+ * - Publish ephemeral live-telemetry frames on the same authenticated stream
+ *   (CONTRACT_SPEC §3.6) while sync and live telemetry are enabled. Live
+ *   frames are the newest state JSON only: never queued or retried, with no
+ *   ack/storage/watermark effect; a failed or unavailable tick is counted
+ *   and skipped so it can never disturb batch upload or command handling.
  *
  * Lifecycle: [start] launches a coroutine inside its own supervised subtree of
  * the caller's scope, so a sync failure can never cancel Home Assistant
@@ -133,7 +150,17 @@ class CompanionSyncClient(
     private val sleeper: suspend (Long) -> Unit = { delay(it) },
     private val randomBytes: (Int) -> ByteArray = { size ->
         ByteArray(size).also { java.security.SecureRandom().nextBytes(it) }
-    }
+    },
+    /**
+     * Full state JSON for live frames, identical in shape to
+     * `GET /api/v1/state`. Production wiring passes `StateStore.json()`.
+     * The default fails closed: an unwired client drops live ticks instead
+     * of publishing a bogus empty payload as if it were vehicle state.
+     */
+    private val liveStateJson: () -> String = {
+        throw IllegalStateException("live telemetry state JSON provider is not configured")
+    },
+    private val wallClock: () -> Long = System::currentTimeMillis
 ) {
     private val statusRef = AtomicReference(
         SyncStatus(
@@ -144,6 +171,12 @@ class CompanionSyncClient(
         )
     )
     private val planner = SyncBatchPlanner(records, state, randomBytes)
+    private val livePublisher = LiveTelemetryPublisher(
+        scooterId = scooterId,
+        stateJson = liveStateJson,
+        latestSequence = { records.newestSequence() },
+        wallClock = wallClock
+    )
     private val ackHandler = SyncAckHandler(state, records, ackVerifier) {
         config().syncDeleteOnUnverifiedAck
     }
@@ -255,9 +288,17 @@ class CompanionSyncClient(
             ?: throw IllegalStateException("phone_id is not a 16-byte hex id")
         val challenge = CompletableDeferred<Unit>()
         val registration = CompletableDeferred<Boolean>()
+        val liveAuthenticated = CompletableDeferred<Unit>()
         val receipt = AtomicReference<BatchReceipt?>(null)
 
         updateStatus { it.copy(phase = SyncPhase.AUTHENTICATING, connected = false) }
+
+        // Live telemetry rides this same stream: this sibling child ticks
+        // from session start, counts (and skips) ticks that arrive before
+        // registration completes, and only sends once [liveAuthenticated]
+        // is completed below. Its loop contains every per-tick failure, so
+        // it can never cancel the handshake, upload loop, or this collector.
+        val liveJob = launch { liveTelemetryLoop(connection, liveAuthenticated) }
 
         val sender = launch {
             connection.send(helloFrame())
@@ -267,6 +308,7 @@ class CompanionSyncClient(
             connection.send(registerPhoneFrame(phoneId))
             val registered = withTimeout(REGISTRATION_TIMEOUT_MS) { registration.await() }
             if (!registered) throw RelayRejectedException("relay rejected phone registration")
+            liveAuthenticated.complete(Unit)
             updateStatus { it.copy(phase = SyncPhase.UPLOADING, connected = true) }
             uploadLoop(connection, phoneId, receipt, cfg)
         }
@@ -298,6 +340,7 @@ class CompanionSyncClient(
             }
         } finally {
             sender.cancel()
+            liveJob.cancel()
         }
     }
 
@@ -341,6 +384,86 @@ class CompanionSyncClient(
                     pendingBatchBytes = 0
                 )
             }
+        }
+    }
+
+    /**
+     * Live-telemetry tick loop for one stream. Runs as a contained sibling
+     * of the uploader: every tick failure (config read, state JSON, newest
+     * sequence, transport send) is caught, counted as a drop, and skipped —
+     * never rethrown into the session scope, so queued sync, command
+     * handling, the sampler, and CAN collection are unaffected. Only
+     * cancellation (session end) exits the loop.
+     *
+     * The first tick fires one interval after the session starts, then one
+     * per `liveIntervalMs`; config is re-read and sanitized every tick so
+     * the bounds hold even for directly-constructed configs and so the
+     * loop honors the current enabled flags. No buffering: if the stream
+     * is not yet authenticated the tick is dropped, never queued for later.
+     *
+     * The local-phone delivery policy pauses batch uploads only; it does
+     * not gate live frames, which are not batch uploads and which the relay
+     * drops harmlessly when no phone is connected to it.
+     */
+    private suspend fun liveTelemetryLoop(
+        connection: RelayConnection,
+        authenticated: CompletableDeferred<Unit>
+    ) {
+        while (currentCoroutineContext().isActive) {
+            val intervalMs = try {
+                config().sanitized().liveIntervalMs
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                recordLiveDrop(error)
+                CompanionConfig.DEFAULT_LIVE_INTERVAL_MS
+            }
+            delay(intervalMs)
+            try {
+                publishLiveTick(connection, authenticated)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                recordLiveDrop(error)
+            }
+        }
+    }
+
+    private suspend fun publishLiveTick(
+        connection: RelayConnection,
+        authenticated: CompletableDeferred<Unit>
+    ) {
+        val cfg = config().sanitized()
+        // Live telemetry is only active while sync itself is enabled and a
+        // live stream has not been turned off. Skips for either reason are
+        // intentional, so they are not counted as drops.
+        if (!cfg.syncEnabled || !cfg.liveTelemetryEnabled) return
+        if (!authenticated.isCompleted) {
+            updateStatus {
+                it.copy(liveFramesDropped = it.liveFramesDropped + 1)
+            }
+            return
+        }
+        // Configured phone id when present; empty = broadcast to all
+        // currently-connected registered phones (relay drops it if none).
+        // latest_sequence and payload carry no sync semantics.
+        val sent = livePublisher.publishOnce(connection, cfg.phoneIdBytes())
+        updateStatus {
+            it.copy(
+                liveFramesSent = it.liveFramesSent + 1,
+                lastLiveTelemetryWallClockMillis = sent.liveTelemetry.sentAtUnixMs,
+                lastLiveError = null
+            )
+        }
+    }
+
+    private fun recordLiveDrop(error: Exception) {
+        // Counts/errors only: a payload is never copied into status or logs.
+        updateStatus {
+            it.copy(
+                liveFramesDropped = it.liveFramesDropped + 1,
+                lastLiveError = describe(error)
+            )
         }
     }
 

@@ -24,6 +24,13 @@ interface RecordSource {
     /** Deletes records with sequence <= [sequence]. Returns the effective watermark. */
     fun ackThrough(sequence: Long): Long
 
+    /**
+     * Newest queued record sequence, or 0 when nothing was ever queued.
+     * Informational only (live telemetry `latest_sequence`): reading it must
+     * never advance, or be treated as, any ack/reclaim watermark.
+     */
+    fun newestSequence(): Long = 0
+
     fun depth(): Long = 0
 }
 
@@ -60,6 +67,8 @@ class QueueRecordSource(private val queue: RecordQueue) : RecordSource {
     }
 
     override fun ackThrough(sequence: Long): Long = queue.ackThrough(sequence)
+
+    override fun newestSequence(): Long = queue.newestSequence()
 
     override fun depth(): Long = queue.depth()
 }

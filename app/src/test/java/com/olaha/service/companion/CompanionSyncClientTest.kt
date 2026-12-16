@@ -9,7 +9,11 @@ import com.olaha.protocol.RecordPayload
 import com.olaha.protocol.SampleField
 import com.olaha.protocol.SampleFieldId
 import com.olaha.protocol.ScooterId
+import com.olaha.service.LocationFix
+import com.olaha.service.StateStore
 import com.olaha.sync.v1.BatchKind
+import com.olaha.sync.v1.EncryptedBatch
+import com.olaha.sync.v1.LiveTelemetryFrame
 import com.olaha.sync.v1.PhoneStored
 import com.olaha.sync.v1.RelayChallenge
 import com.olaha.sync.v1.RelayStored
@@ -28,6 +32,7 @@ import kotlinx.coroutines.flow.consumeAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -69,7 +74,10 @@ class CompanionSyncClientTest {
         syncEnabled: Boolean = true,
         deleteOnUnverifiedAck: Boolean = false,
         maxRecords: Int = 64,
-        maxBytes: Long = 256 * 1024
+        maxBytes: Long = 256 * 1024,
+        // Batch tests assert exact frame sequences; live tests opt in.
+        liveEnabled: Boolean = false,
+        liveIntervalMs: Long = 500L
     ) = CompanionConfig(
         enabled = true,
         syncEnabled = syncEnabled,
@@ -79,6 +87,8 @@ class CompanionSyncClientTest {
         syncBatchMaxRecords = maxRecords,
         syncBatchMaxBytes = maxBytes,
         syncPollIntervalMs = 250L,
+        liveTelemetryEnabled = liveEnabled,
+        liveIntervalMs = liveIntervalMs,
         syncDeleteOnUnverifiedAck = deleteOnUnverifiedAck
     )
 
@@ -90,7 +100,9 @@ class CompanionSyncClientTest {
         random: () -> ByteArray = {
             val value = batchIdCounter.getAndIncrement()
             ByteArray(16) { index -> ((value * 31) + index).toByte() }
-        }
+        },
+        liveStateJson: () -> String = { "{}" },
+        wallClock: () -> Long = System::currentTimeMillis
     ) = CompanionSyncClient(
         records = QueueRecordSource(queue),
         state = state,
@@ -101,7 +113,9 @@ class CompanionSyncClientTest {
         scooterId = scooterId,
         config = { config },
         ackVerifier = ackVerifier,
-        randomBytes = { size -> random().copyOf(size) }
+        randomBytes = { size -> random().copyOf(size) },
+        liveStateJson = liveStateJson,
+        wallClock = wallClock
     )
 
     private class FakeConnection : RelayConnection {
@@ -127,6 +141,24 @@ class CompanionSyncClientTest {
         }
 
         suspend fun nextFrame(): ScooterFrame = withTimeout(5_000) { sent.receive() }
+
+        /** Next batch frame, skipping any interleaved live frames. */
+        suspend fun nextBatchFrame(): EncryptedBatch {
+            while (true) {
+                val frame = nextFrame()
+                if (frame.frameCase == ScooterFrame.FrameCase.BATCH) return frame.batch
+            }
+        }
+
+        /** Next live frame, skipping any interleaved batch frames. */
+        suspend fun nextLiveFrame(): LiveTelemetryFrame {
+            while (true) {
+                val frame = nextFrame()
+                if (frame.frameCase == ScooterFrame.FrameCase.LIVE_TELEMETRY) {
+                    return frame.liveTelemetry
+                }
+            }
+        }
     }
 
     private suspend fun FakeConnection.handshake() {
@@ -197,7 +229,7 @@ class CompanionSyncClientTest {
             val job = launch(Dispatchers.Default) { client.runSession(connection) }
             try {
                 connection.handshake()
-                val batch = connection.nextFrame().batch
+                val batch = connection.nextBatchFrame()
                 assertEquals(1L, batch.firstSequence)
                 assertEquals(3L, batch.lastSequence)
                 assertEquals(BatchKind.BATCH_KIND_TELEMETRY, batch.kind)
@@ -232,7 +264,7 @@ class CompanionSyncClientTest {
             val job = launch(Dispatchers.Default) { client.runSession(connection) }
             try {
                 connection.handshake()
-                val batch = connection.nextFrame().batch
+                val batch = connection.nextBatchFrame()
                 connection.reply(relayStored(batch.batchId))
                 connection.reply(phoneStored(1))
                 awaitCondition { client.status().retainedUnverifiedAcks == 1L }
@@ -258,7 +290,7 @@ class CompanionSyncClientTest {
             val job = launch(Dispatchers.Default) { client.runSession(connection) }
             try {
                 connection.handshake()
-                val batch = connection.nextFrame().batch
+                val batch = connection.nextBatchFrame()
                 connection.reply(relayStored(batch.batchId))
                 connection.reply(phoneStored(1))
                 awaitCondition { client.status().verifiedAcks == 1L }
@@ -286,7 +318,7 @@ class CompanionSyncClientTest {
             val job = launch(Dispatchers.Default) { client.runSession(connection) }
             try {
                 connection.handshake()
-                val batch = connection.nextFrame().batch
+                val batch = connection.nextBatchFrame()
                 connection.reply(relayStored(batch.batchId))
                 // The local upload receipt must be durable before an ack can be
                 // bounded by it.
@@ -364,19 +396,19 @@ class CompanionSyncClientTest {
             try {
                 connection.handshake()
 
-                val first = connection.nextFrame().batch
+                val first = connection.nextBatchFrame()
                 assertEquals(1L, first.firstSequence)
                 assertEquals(3L, first.lastSequence)
                 assertEquals(BatchKind.BATCH_KIND_TELEMETRY, first.kind)
                 connection.reply(relayStored(first.batchId))
 
-                val second = connection.nextFrame().batch
+                val second = connection.nextBatchFrame()
                 assertEquals(4L, second.firstSequence)
                 assertEquals(4L, second.lastSequence)
                 assertEquals(BatchKind.BATCH_KIND_GAP, second.kind)
                 connection.reply(relayStored(second.batchId))
 
-                val third = connection.nextFrame().batch
+                val third = connection.nextBatchFrame()
                 assertEquals(5L, third.firstSequence)
                 assertEquals(6L, third.lastSequence)
                 assertEquals(BatchKind.BATCH_KIND_TELEMETRY, third.kind)
@@ -423,6 +455,162 @@ class CompanionSyncClientTest {
             } finally {
                 client.stop()
                 scope.cancel()
+            }
+        }
+    }
+
+    // --- live telemetry ---------------------------------------------------
+
+    @Test
+    fun liveFrameSendsStateJsonOnAuthenticatedStreamWithoutTouchingWatermarks() = runBlocking {
+        val queue = queue()
+        queue.use {
+            repeat(3) { index -> it.append(RecordKind.SAMPLE, sample(index), 1L, 1L) }
+            val vehicleState = StateStore()
+            vehicleState.batteryPercent = 42.0
+            vehicleState.applyLocationFix(
+                LocationFix(
+                    latitudeDeg = 16.991393,
+                    longitudeDeg = 73.308865,
+                    accuracyM = 10.0,
+                    altitudeM = 612.5,
+                    speedMps = 5.0,
+                    bearingDeg = 123.25,
+                    provider = "gps",
+                    fixElapsedRealtimeNanos = 0L
+                ),
+                1.5
+            )
+            val state = state()
+            val connection = FakeConnection()
+            val client = client(
+                it, state,
+                config(liveEnabled = true, liveIntervalMs = 500L),
+                liveStateJson = { vehicleState.json() },
+                wallClock = { 1_700_000_000_123L }
+            )
+            val job = launch(Dispatchers.Default) { client.runSession(connection) }
+            try {
+                connection.handshake()
+                // The queued batch still uploads on the same stream.
+                val batch = connection.nextBatchFrame()
+                connection.reply(relayStored(batch.batchId))
+                awaitCondition { state.uploadedThrough == 3L }
+
+                val live = connection.nextLiveFrame()
+                assertArrayEquals(scooterId.bytes, live.scooterId.toByteArray())
+                assertArrayEquals(phoneId, live.phoneId.toByteArray())
+                assertEquals(1_700_000_000_123L, live.sentAtUnixMs)
+                assertEquals(3L, live.latestSequence)
+                assertEquals(1, live.payloadVersion)
+
+                val payload = JSONObject(live.payload.toStringUtf8())
+                assertEquals(16.991393, payload.getDouble("latitude"), 0.0)
+                assertEquals(73.308865, payload.getDouble("longitude"), 0.0)
+                assertEquals(42.0, payload.getDouble("battery_percent"), 0.0)
+                assertEquals("gps", payload.getString("location_provider"))
+
+                awaitCondition { client.status().liveFramesSent >= 1L }
+                assertEquals(
+                    1_700_000_000_123L,
+                    client.status().lastLiveTelemetryWallClockMillis
+                )
+                // Ephemeral only: no ack cursor, watermark, or deletion moved.
+                assertEquals(0L, state.ackedThrough)
+                assertEquals(0L, it.status().ackThrough)
+                assertEquals(3L, it.status().recordCount)
+            } finally {
+                connection.endStream()
+                job.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test
+    fun noLiveFramesAreSentWhileSyncIsDisabled() = runBlocking {
+        val queue = queue()
+        queue.use {
+            it.append(RecordKind.SAMPLE, sample(), 1L, 1L)
+            val connection = FakeConnection()
+            val client = client(
+                it, state(),
+                config(syncEnabled = false, liveEnabled = true, liveIntervalMs = 500L)
+            )
+            val job = launch(Dispatchers.Default) { client.runSession(connection) }
+            try {
+                connection.handshake()
+                // The batch upload seam still runs in a directly-driven
+                // session, but no live frame may appear while sync is off.
+                val batch = connection.nextBatchFrame()
+                connection.reply(relayStored(batch.batchId))
+                delay(700)
+                assertEquals(0L, client.status().liveFramesSent)
+                assertEquals(0L, client.status().liveFramesDropped)
+                assertTrue(connection.sent.tryReceive().isFailure)
+            } finally {
+                connection.endStream()
+                job.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test
+    fun liveTicksBeforeAuthenticationAreDroppedNotQueued() = runBlocking {
+        val queue = queue()
+        queue.use {
+            val connection = FakeConnection()
+            val client = client(
+                it, state(),
+                config(liveEnabled = true, liveIntervalMs = 500L)
+            )
+            val job = launch(Dispatchers.Default) { client.runSession(connection) }
+            try {
+                // Only Hello goes out: no challenge, so never authenticated.
+                assertEquals(ScooterFrame.FrameCase.HELLO, connection.nextFrame().frameCase)
+                awaitCondition { client.status().liveFramesDropped >= 1L }
+                assertEquals(0L, client.status().liveFramesSent)
+                assertTrue(connection.sent.tryReceive().isFailure)
+            } finally {
+                connection.endStream()
+                job.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test
+    fun livePublisherErrorsAreContainedAndLaterTicksRecover() = runBlocking {
+        val queue = queue()
+        queue.use {
+            repeat(2) { index -> it.append(RecordKind.SAMPLE, sample(index), 1L, 1L) }
+            val calls = java.util.concurrent.atomic.AtomicInteger()
+            val flakyJson: () -> String = {
+                if (calls.getAndIncrement() < 2) throw IllegalStateException("state boom")
+                """{"battery_percent":42.0}"""
+            }
+            val state = state()
+            val connection = FakeConnection()
+            val client = client(
+                it, state,
+                config(liveEnabled = true, liveIntervalMs = 500L),
+                liveStateJson = flakyJson
+            )
+            val job = launch(Dispatchers.Default) { client.runSession(connection) }
+            try {
+                connection.handshake()
+                // Queued sync is unaffected by the failing live provider.
+                val batch = connection.nextBatchFrame()
+                connection.reply(relayStored(batch.batchId))
+                awaitCondition { state.uploadedThrough == 2L }
+
+                awaitCondition {
+                    client.status().liveFramesDropped >= 2L && client.status().liveFramesSent >= 1L
+                }
+                assertTrue(job.isActive)
+                assertEquals(2L, it.status().recordCount)
+                assertEquals(0L, state.ackedThrough)
+            } finally {
+                connection.endStream()
+                job.cancelAndJoin()
             }
         }
     }

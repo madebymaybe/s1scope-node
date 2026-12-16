@@ -298,6 +298,79 @@ class CompanionSettingsValidatorTest {
     }
 
     @Test
+    fun liveTelemetryDefaultsToEnabledEveryTwoSeconds() {
+        val config = CompanionSettingsValidator.validate(validDraft()).config!!
+        assertTrue(config.liveTelemetryEnabled)
+        assertEquals(CompanionConfig.DEFAULT_LIVE_INTERVAL_MS, config.liveIntervalMs)
+        assertEquals(2_000L, CompanionConfig.DEFAULT_LIVE_INTERVAL_MS)
+
+        val defaults = CompanionConfig()
+        assertTrue(defaults.liveTelemetryEnabled)
+        assertEquals(2_000L, defaults.liveIntervalMs)
+    }
+
+    @Test
+    fun liveTelemetrySettingsPersistWhenEdited() {
+        val result = CompanionSettingsValidator.validate(
+            validDraft().copy(liveTelemetryEnabled = false, liveIntervalMs = "1500")
+        )
+        assertTrue(result.errors.toString(), result.isValid)
+        assertFalse(result.config!!.liveTelemetryEnabled)
+        assertEquals(1_500L, result.config!!.liveIntervalMs)
+    }
+
+    @Test
+    fun liveIntervalMustBeWithinBounds() {
+        assertEquals(
+            CompanionConfig.MIN_LIVE_INTERVAL_MS,
+            CompanionSettingsValidator.validate(
+                validDraft().copy(liveIntervalMs = CompanionConfig.MIN_LIVE_INTERVAL_MS.toString())
+            ).config!!.liveIntervalMs
+        )
+        assertEquals(
+            CompanionConfig.MAX_LIVE_INTERVAL_MS,
+            CompanionSettingsValidator.validate(
+                validDraft().copy(liveIntervalMs = CompanionConfig.MAX_LIVE_INTERVAL_MS.toString())
+            ).config!!.liveIntervalMs
+        )
+
+        assertError(
+            CompanionSettingsField.LIVE_INTERVAL,
+            validDraft().copy(liveIntervalMs = "abc")
+        )
+        assertError(
+            CompanionSettingsField.LIVE_INTERVAL,
+            validDraft().copy(liveIntervalMs = "")
+        )
+        assertError(
+            CompanionSettingsField.LIVE_INTERVAL,
+            validDraft().copy(liveIntervalMs = (CompanionConfig.MIN_LIVE_INTERVAL_MS - 1).toString())
+        )
+        assertError(
+            CompanionSettingsField.LIVE_INTERVAL,
+            validDraft().copy(liveIntervalMs = (CompanionConfig.MAX_LIVE_INTERVAL_MS + 1).toString())
+        )
+        assertError(
+            CompanionSettingsField.LIVE_INTERVAL,
+            validDraft().copy(liveIntervalMs = "0")
+        )
+    }
+
+    @Test
+    fun liveIntervalIsClampedWhenConfigIsSanitized() {
+        assertEquals(
+            CompanionConfig.MIN_LIVE_INTERVAL_MS,
+            CompanionConfig(liveIntervalMs = 1L).sanitized().liveIntervalMs
+        )
+        assertEquals(
+            CompanionConfig.MAX_LIVE_INTERVAL_MS,
+            CompanionConfig(liveIntervalMs = 999_999L).sanitized().liveIntervalMs
+        )
+        assertEquals(500L, CompanionConfig.MIN_LIVE_INTERVAL_MS)
+        assertEquals(30_000L, CompanionConfig.MAX_LIVE_INTERVAL_MS)
+    }
+
+    @Test
     fun invalidDraftHasNoConfig() {
         val result = CompanionSettingsValidator.validate(validDraft().copy(sampleIntervalMs = "0"))
         assertFalse(result.isValid)

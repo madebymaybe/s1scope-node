@@ -19,6 +19,8 @@ data class CompanionSettingsDraft(
     val relayPort: String = "",
     val relayTls: Boolean = false,
     val phoneIdHex: String = "",
+    val liveTelemetryEnabled: Boolean = true,
+    val liveIntervalMs: String = CompanionConfig.DEFAULT_LIVE_INTERVAL_MS.toString(),
     val syncDeleteOnUnverifiedAck: Boolean = false,
     val localSyncEnabled: Boolean = false,
     val localSyncPort: String = CompanionConfig.DEFAULT_LOCAL_SYNC_PORT.toString()
@@ -34,6 +36,7 @@ enum class CompanionSettingsField {
     RELAY_PORT,
     LOCAL_SYNC_PORT,
     PHONE_ID,
+    LIVE_INTERVAL,
     SYNC
 }
 
@@ -165,6 +168,19 @@ object CompanionSettingsValidator {
                     "Phone ID may only contain hex digits 0-9 and a-f."
         }
 
+        val liveInterval = draft.liveIntervalMs.trim().toLongOrNull()
+        when {
+            liveInterval == null ->
+                errors[CompanionSettingsField.LIVE_INTERVAL] =
+                    "Enter a whole number of milliseconds."
+            liveInterval < CompanionConfig.MIN_LIVE_INTERVAL_MS ->
+                errors[CompanionSettingsField.LIVE_INTERVAL] =
+                    "Live telemetry interval must be at least ${CompanionConfig.MIN_LIVE_INTERVAL_MS} ms."
+            liveInterval > CompanionConfig.MAX_LIVE_INTERVAL_MS ->
+                errors[CompanionSettingsField.LIVE_INTERVAL] =
+                    "Live telemetry interval must be at most ${CompanionConfig.MAX_LIVE_INTERVAL_MS} ms."
+        }
+
         val localPortText = draft.localSyncPort.trim()
         val localPort = if (localPortText.isEmpty()) null else localPortText.toIntOrNull()
         when {
@@ -197,6 +213,8 @@ object CompanionSettingsValidator {
                 relayPort = port ?: 0,
                 relayTls = draft.relayTls,
                 phoneIdHex = phoneId,
+                liveTelemetryEnabled = draft.liveTelemetryEnabled,
+                liveIntervalMs = liveInterval!!,
                 syncDeleteOnUnverifiedAck = draft.syncDeleteOnUnverifiedAck,
                 localSyncEnabled = draft.localSyncEnabled,
                 localSyncPort = localPort ?: CompanionConfig.DEFAULT_LOCAL_SYNC_PORT

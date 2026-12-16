@@ -68,7 +68,9 @@ class DeliveryPolicyTest {
         phoneIdHex = phoneIdHex,
         syncBatchMaxRecords = 10,
         syncBatchMaxBytes = 64 * 1024,
-        syncPollIntervalMs = 100L
+        syncPollIntervalMs = 100L,
+        // This test asserts that no relay frame is sent while paused.
+        liveTelemetryEnabled = false
     )
 
     private fun sample(value: Int = 1): RecordPayload = RecordPayload.Sample(

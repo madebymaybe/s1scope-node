@@ -77,6 +77,9 @@ class MainActivity : Activity() {
     private lateinit var phoneIdInput: EditText
     private lateinit var phoneIdError: TextView
     private lateinit var syncWarning: TextView
+    private lateinit var liveTelemetryCheck: CheckBox
+    private lateinit var liveIntervalInput: EditText
+    private lateinit var liveIntervalError: TextView
     private lateinit var deleteUnverifiedCheck: CheckBox
     private lateinit var localSyncEnabledCheck: CheckBox
     private lateinit var localSyncPortInput: EditText
@@ -440,6 +443,8 @@ class MainActivity : Activity() {
                 appendLine("  consecutive failures: ${sync.consecutiveFailures}    retry in: ${sync.nextRetryInMs?.let { "${it} ms" } ?: "-"}")
                 appendLine("  pending batch: ${sync.pendingBatchBytes} bytes")
                 appendLine("  paused for local phone: ${yesNo(sync.pausedForLocalPhone)}")
+                appendLine("  live telemetry: ${yesNo(config.liveTelemetryEnabled)}    last live frame: ${formatTime(sync.lastLiveTelemetryWallClockMillis)}")
+                appendLine("  live frames sent: ${sync.liveFramesSent}    dropped: ${sync.liveFramesDropped}    last live error: ${sync.lastLiveError ?: "none"}")
                 appendLine("  last error: ${sync.lastError ?: "none"}")
             }
             appendLine()
@@ -521,6 +526,23 @@ class MainActivity : Activity() {
         ).let { phoneIdInput = it.first; phoneIdError = it.second }
         group.addView(bodyText("Enter the phone ID shown in S1Scope Mobile -> Relay settings"))
 
+        liveTelemetryCheck = addCheck(
+            group,
+            "Enable live telemetry over the relay (ephemeral, latest-wins)",
+            companionConfig.liveTelemetryEnabled
+        )
+        addInput(
+            group,
+            "Live telemetry interval (ms)",
+            companionConfig.liveIntervalMs.toString(),
+            InputType.TYPE_CLASS_NUMBER
+        ).let { liveIntervalInput = it.first; liveIntervalError = it.second }
+        group.addView(bodyText(
+            "Only active while relay sync above is enabled and its stream is authenticated. " +
+                "Live frames are display hints only: they are never queued, acknowledged, or " +
+                "used to delete queued records."
+        ))
+
         deleteUnverifiedCheck = addCheck(
             group,
             "DANGEROUS (dev): delete queue records on an unverified relay ack",
@@ -572,6 +594,7 @@ class MainActivity : Activity() {
         bindMessage(relayHostError, validation.errors[CompanionSettingsField.RELAY_HOST])
         bindMessage(relayPortError, validation.errors[CompanionSettingsField.RELAY_PORT])
         bindMessage(localSyncPortError, validation.errors[CompanionSettingsField.LOCAL_SYNC_PORT])
+        bindMessage(liveIntervalError, validation.errors[CompanionSettingsField.LIVE_INTERVAL])
         bindMessage(
             phoneIdError,
             validation.errors[CompanionSettingsField.PHONE_ID],
@@ -593,6 +616,7 @@ class MainActivity : Activity() {
         companionConfig = config
         // Show the normalized value that was actually persisted.
         phoneIdInput.setText(config.phoneIdHex)
+        liveIntervalInput.setText(config.liveIntervalMs.toString())
         // Restarts only the companion child jobs; HA telemetry keeps running.
         startService(
             Intent(this, TelemetryService::class.java)
@@ -616,6 +640,8 @@ class MainActivity : Activity() {
         relayPort = relayPortInput.text.toString(),
         relayTls = relayTlsCheck.isChecked,
         phoneIdHex = phoneIdInput.text.toString(),
+        liveTelemetryEnabled = liveTelemetryCheck.isChecked,
+        liveIntervalMs = liveIntervalInput.text.toString(),
         syncDeleteOnUnverifiedAck = deleteUnverifiedCheck.isChecked,
         localSyncEnabled = localSyncEnabledCheck.isChecked,
         localSyncPort = localSyncPortInput.text.toString()

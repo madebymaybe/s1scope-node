@@ -150,7 +150,8 @@ class CompanionSyncIntegrationTest {
         phoneIdHex = phoneIdHex,
         syncBatchMaxRecords = 10,
         syncBatchMaxBytes = 64 * 1024,
-        syncPollIntervalMs = 250L
+        syncPollIntervalMs = 250L,
+        liveTelemetryEnabled = false
     )
 
     @Test

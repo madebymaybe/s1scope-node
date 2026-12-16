@@ -194,6 +194,15 @@ class RecordQueue(
     override fun depth(): Long = synchronized(lock) { totalRecords }
 
     /**
+     * Newest sequence ever assigned to a stored record (0 when none), matching
+     * [QueueStatus.newestSequence]. Read-only and informational: it advances
+     * no watermark and authorizes no deletion.
+     */
+    fun newestSequence(): Long = synchronized(lock) {
+        segments.lastOrNull { !it.isEmpty }?.lastSequence ?: (nextSequence - 1)
+    }
+
+    /**
      * Records with sequence <= [sequence] are acknowledged and deleted.
      * Only whole segments are deleted; a partially acknowledged segment stays
      * until a later acknowledgement or eviction covers it.
