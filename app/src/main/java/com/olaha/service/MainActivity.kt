@@ -104,11 +104,16 @@ class MainActivity : Activity() {
     private lateinit var bleApplyResult: TextView
     private lateinit var bleStatusText: TextView
 
+    // TEMPORARY DEBUG read-only CAN capture toggle/status (see CanCapture).
+    private lateinit var canCaptureButton: Button
+    private lateinit var canCaptureStatusText: TextView
+
     private val statusTick = object : Runnable {
         override fun run() {
             refreshCompanionStatus()
             refreshPairing()
             refreshBleStatus()
+            refreshCanCaptureStatus()
             statusHandler.postDelayed(this, STATUS_REFRESH_MS)
         }
     }
@@ -130,6 +135,8 @@ class MainActivity : Activity() {
         root.addView(settingsSection())
         root.addView(divider())
         root.addView(bleUnlockSection())
+        root.addView(divider())
+        root.addView(canCaptureSection())
         setContentView(ScrollView(this).apply { addView(root) })
         requestLocationPermissionIfNeeded()
     }
@@ -295,6 +302,7 @@ class MainActivity : Activity() {
         refreshPairing()
         refreshCompanionStatus()
         refreshBleStatus()
+        refreshCanCaptureStatus()
         statusHandler.postDelayed(statusTick, STATUS_REFRESH_MS)
     }
 
@@ -897,6 +905,65 @@ class MainActivity : Activity() {
                 }
                 appendLine("Last error: ${status.lastError ?: "none"}")
             }
+        }
+    }
+
+    // --- TEMPORARY DEBUG CAN capture (read-only) --------------------------
+    // Remove or repurpose this section, CanCapture, and its TelemetryService
+    // hook after the Phase-2 lock/unlock capture session.
+
+    private fun canCaptureSection(): LinearLayout {
+        val group = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        group.addView(sectionTitle("CAN capture (TEMPORARY DEBUG)"))
+        group.addView(bodyText(
+            "Temporary read-only capture for diagnosing the stock lock/unlock CAN " +
+                "sequence. Captures 0x690, 0x691, 0x144, 0x440, 0x211, 0x645, 0x660, " +
+                "0x6B0, 0x6B4, 0x6D3 and 0x6D5 to files/can_capture_<start>.log. " +
+                "It never writes CAN frames and auto-stops at 5 MB."
+        ))
+        canCaptureButton = Button(this).apply {
+            text = "Start CAN capture"
+            setOnClickListener { onCanCaptureButtonClick() }
+        }
+        group.addView(canCaptureButton)
+        canCaptureStatusText = TextView(this).apply {
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+            setBackgroundColor(0xFFF2F2F2.toInt())
+            setPadding(16, 16, 16, 16)
+            text = "Waiting for the telemetry service..."
+        }
+        group.addView(canCaptureStatusText)
+        refreshCanCaptureStatus()
+        return group
+    }
+
+    private fun onCanCaptureButtonClick() {
+        val status = TelemetryService.currentCanCaptureStatus()
+        if (status?.enabled == true) {
+            TelemetryService.currentCanCaptureStop()
+        } else {
+            TelemetryService.currentCanCaptureStart()
+        }
+        refreshCanCaptureStatus()
+    }
+
+    private fun refreshCanCaptureStatus() {
+        if (!::canCaptureStatusText.isInitialized || !::canCaptureButton.isInitialized) return
+        val status = TelemetryService.currentCanCaptureStatus()
+        if (status == null) {
+            canCaptureButton.text = "Start CAN capture"
+            canCaptureStatusText.text = "CAN capture: service not running"
+            return
+        }
+        canCaptureButton.text =
+            if (status.enabled) "Stop CAN capture" else "Start CAN capture"
+        canCaptureStatusText.text = buildString {
+            appendLine("Enabled: ${yesNo(status.enabled)}    cap hit: ${yesNo(status.capHit)}")
+            appendLine("File: ${status.fileName ?: "-"}")
+            appendLine("Lines: ${status.linesWritten}    Bytes: ${status.bytesWritten}/${status.maxBytes}")
+            status.filePath?.let { appendLine("Path: $it") }
         }
     }
 

@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -75,12 +76,16 @@ class TelemetryService : Service() {
     private val bleRestartMutex = Mutex()
     @Volatile private var bleShutdown = false
     @Volatile private var bleController: BleUnlockController? = null
+    /** TEMPORARY DEBUG read-only CAN capture; owned here, toggled from MainActivity. */
+    @Volatile private var canCapture: CanCapture? = null
     /** Last foregroundServiceType passed to startForeground (0 below API 29). */
     @Volatile private var foregroundType = 0
 
     override fun onCreate() {
         super.onCreate()
         current = this
+        // TEMPORARY DEBUG: read-only capture to filesDir; see CanCapture.
+        canCapture = CanCapture(filesDir)
         decoder = CanDecoder(this)
         state.restoreDisplaySoc(
             getSharedPreferences(PREFS, MODE_PRIVATE)
@@ -444,6 +449,15 @@ class TelemetryService : Service() {
     /** BLE unlock status snapshot, or null when the controller never started. */
     fun bleStatus(): BleUnlockStatus? = bleController?.status()
 
+    // TEMPORARY DEBUG read-only CAN capture (see CanCapture). Wired to
+    // MainActivity through the current* companion accessors below, mirroring
+    // bleStatus(). Null only before onCreate has created the capture.
+    fun canCaptureStatus(): CanCapture.Status? = canCapture?.status()
+
+    fun canCaptureStart(): CanCapture.Status? = canCapture?.start()
+
+    fun canCaptureStop(): CanCapture.Status? = canCapture?.stop()
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_RESTART_COMPANION) {
             scope.launch {
@@ -504,12 +518,18 @@ class TelemetryService : Service() {
                 stub.canDumpStream(Empty.getDefaultInstance()).collect { packet ->
                     val receivedAt = java.time.Instant.now().toString()
                     state.markCanPacket(receivedAt)
-                    val vehicleFrame = decoder.decode(packet.canFrame.toByteArray())?.let {
+                    val frameBytes = packet.canFrame.toByteArray()
+                    val decoded = decoder.decode(frameBytes)
+                    val vehicleFrame = decoded?.let {
                         if (it.id !in CAN_ID_SET) return@let false
                         val isVehicleFrame = state.markCanFrame(it.id, it.rawId, receivedAt)
                         apply(it, receivedAt)
                         isVehicleFrame
                     } ?: false
+                    // TEMPORARY DEBUG: read-only CAN capture after decode.
+                    // Independent of CAN_ID_SET above: most capture ids are not
+                    // vehicle frames, so this must not live inside that let.
+                    recordCanCaptureForDebug(frameBytes, decoded)
                     if (vehicleFrame) count++
                     val now = System.currentTimeMillis()
                     if (now - second >= 1000) {
@@ -526,6 +546,32 @@ class TelemetryService : Service() {
                 channel?.shutdownNow()
                 channel = null
             }
+        }
+    }
+
+    /**
+     * TEMPORARY DEBUG: mirrors one decoded frame into the read-only CAN
+     * capture file (and logcat under the "CanCapture" tag) when capturing is
+     * enabled for its id. [CanCapture.record] already never throws; the
+     * try/catch here is belt-and-braces so this debug hook can never break
+     * the CAN loop. Read-only: nothing here writes a CAN frame.
+     */
+    private fun recordCanCaptureForDebug(frameBytes: ByteArray, decoded: DecodedFrame?) {
+        val capture = canCapture ?: return
+        val frame = decoded ?: return
+        if (!capture.shouldCapture(frame.id)) return
+        if (frameBytes.size < 16) return
+        try {
+            val line = capture.record(
+                frameId = frame.id,
+                payloadHex = CanCapture.payloadHex(frameBytes, 8, 16),
+                signals = frame.signals,
+                wallMs = System.currentTimeMillis(),
+                elapsedMs = SystemClock.elapsedRealtime()
+            )
+            if (line != null) Log.i(CanCapture.LOG_TAG, line)
+        } catch (error: Exception) {
+            Log.w(CanCapture.LOG_TAG, "CAN capture failed; telemetry continues", error)
         }
     }
 
@@ -725,6 +771,8 @@ class TelemetryService : Service() {
         synchronized(companionLock) { companionShutdown = true }
         bleShutdown = true
         stopBleUnlock()
+        // TEMPORARY DEBUG: flush/close any in-progress CAN capture.
+        canCapture?.stop()
         stopCompanionJobs()
         nsd?.stop()
         api?.stop()
@@ -766,6 +814,13 @@ class TelemetryService : Service() {
         fun currentLocalSyncStatus(): LocalSyncStatus? = current?.companionLocalSyncStatus()
 
         fun currentBleStatus(): BleUnlockStatus? = current?.bleStatus()
+
+        // TEMPORARY DEBUG CAN capture accessors, mirroring currentBleStatus().
+        fun currentCanCaptureStatus(): CanCapture.Status? = current?.canCaptureStatus()
+
+        fun currentCanCaptureStart(): CanCapture.Status? = current?.canCaptureStart()
+
+        fun currentCanCaptureStop(): CanCapture.Status? = current?.canCaptureStop()
         private const val PREFS = "ola_telemetry"
         private const val KEY = "api_key"
         private const val KEY_DISPLAY_SOC = "display_soc_percent"
