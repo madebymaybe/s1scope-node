@@ -80,6 +80,34 @@ class UnlockActuatorResultTest {
     }
 
     @Test
+    fun alreadyLockedConfirmsImmediatelyWhenExpectingLocked() {
+        val clock = FakeClock()
+        val result = awaitUnlockConfirmation(
+            lockedProvider = { true },
+            monotonicMs = clock.monotonic,
+            sleepMs = clock.sleep,
+            expectedLocked = true
+        )
+        assertEquals(UnlockActuatorResult.CONFIRMED, result)
+        assertTrue("no sleep expected, got ${clock.sleeps}", clock.sleeps.isEmpty())
+    }
+
+    @Test
+    fun lockObservedOnThirdSampleConfirms() {
+        val clock = FakeClock()
+        val calls = AtomicInteger(0)
+        // false, false, true -> confirmed on the sample after 2 sleeps.
+        val result = awaitUnlockConfirmation(
+            lockedProvider = { calls.incrementAndGet() >= 3 },
+            monotonicMs = clock.monotonic,
+            sleepMs = clock.sleep,
+            expectedLocked = true
+        )
+        assertEquals(UnlockActuatorResult.CONFIRMED, result)
+        assertEquals(listOf(250L, 250L), clock.sleeps)
+    }
+
+    @Test
     fun unlockObservedOnThirdSampleConfirms() {
         val clock = FakeClock()
         val calls = AtomicInteger(0)

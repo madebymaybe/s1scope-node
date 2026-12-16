@@ -26,6 +26,23 @@ class BleAuthTest {
     }
 
     @Test
+    fun lockProofMatchesKnownAnswerAndIsDomainSeparatedFromUnlock() {
+        // proof = HMAC_SHA256(secret, b"lock-v1" + nonce), computed
+        // independently with Python hmac/hashlib.
+        val lockProof = BleAuth.lockProof(secret, nonce)
+        assertEquals(
+            "b43726c1b573f89effbb69ec29963246ee50d3c9e1b52b6ab85bc15177e37082",
+            toHex(lockProof)
+        )
+        assertFalse(lockProof.contentEquals(BleAuth.connectionProof(secret, nonce)))
+
+        assertTrue(BleAuth.verifyLockProof(secret, nonce, lockProof))
+        // An unlock proof never authorizes a lock, and vice versa.
+        assertFalse(BleAuth.verifyLockProof(secret, nonce, BleAuth.connectionProof(secret, nonce)))
+        assertFalse(BleAuth.verifyConnectionProof(secret, nonce, lockProof))
+    }
+
+    @Test
     fun proximityTokenMatchesKnownAnswer() {
         val token = BleAuth.proximityToken(secret, 42L)
         assertEquals(BleAuth.TOKEN_BYTES, token.size)

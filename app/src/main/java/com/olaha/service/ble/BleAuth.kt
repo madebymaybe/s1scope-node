@@ -46,6 +46,7 @@ object BleAuth {
     const val COUNTER_BYTES = 8
 
     private const val CONNECTION_DOMAIN = "unlock-v1"
+    private const val LOCK_DOMAIN = "lock-v1"
     private const val PROXIMITY_DOMAIN = "prox-v1"
 
     private val secureRandom = SecureRandom()
@@ -71,24 +72,46 @@ object BleAuth {
     fun constantTimeEquals(expected: ByteArray, actual: ByteArray): Boolean =
         MessageDigest.isEqual(expected, actual)
 
-    fun connectionProof(secret: ByteArray, nonce: ByteArray): ByteArray {
+    fun connectionProof(secret: ByteArray, nonce: ByteArray): ByteArray =
+        proofFor(CONNECTION_DOMAIN, secret, nonce)
+
+    /**
+     * `HMAC(secret, "lock-v1" || nonce)`: the proof for a lock command.
+     * A separate domain from [connectionProof] means a captured unlock
+     * proof can never authorize a lock (or vice versa).
+     */
+    fun lockProof(secret: ByteArray, nonce: ByteArray): ByteArray =
+        proofFor(LOCK_DOMAIN, secret, nonce)
+
+    private fun proofFor(domainText: String, secret: ByteArray, nonce: ByteArray): ByteArray {
         require(secret.size == SECRET_BYTES) { "secret must be $SECRET_BYTES bytes" }
         require(nonce.size == NONCE_BYTES) { "nonce must be $NONCE_BYTES bytes" }
-        val domain = CONNECTION_DOMAIN.toByteArray(Charsets.US_ASCII)
+        val domain = domainText.toByteArray(Charsets.US_ASCII)
         return hmacSha256(secret, domain + nonce)
     }
 
     /**
-     * Verifies a phone proof against a nonce. Returns false (rather than
-     * throwing) for malformed sizes so callers can treat every failure path
-     * uniformly.
+     * Verifies a phone unlock proof against a nonce. Returns false (rather
+     * than throwing) for malformed sizes so callers can treat every failure
+     * path uniformly.
      */
-    fun verifyConnectionProof(secret: ByteArray, nonce: ByteArray, proof: ByteArray): Boolean {
+    fun verifyConnectionProof(secret: ByteArray, nonce: ByteArray, proof: ByteArray): Boolean =
+        verifyProof(CONNECTION_DOMAIN, secret, nonce, proof)
+
+    /** Verifies a phone lock proof against a nonce; same failure stance as [verifyConnectionProof]. */
+    fun verifyLockProof(secret: ByteArray, nonce: ByteArray, proof: ByteArray): Boolean =
+        verifyProof(LOCK_DOMAIN, secret, nonce, proof)
+
+    private fun verifyProof(
+        domainText: String,
+        secret: ByteArray,
+        nonce: ByteArray,
+        proof: ByteArray
+    ): Boolean {
         if (secret.size != SECRET_BYTES || nonce.size != NONCE_BYTES || proof.size != PROOF_BYTES) {
             return false
         }
-        val expected = connectionProof(secret, nonce)
-        return constantTimeEquals(expected, proof)
+        return constantTimeEquals(proofFor(domainText, secret, nonce), proof)
     }
 
     /** Compares a computed expected proof with a presented one, in constant time. */
@@ -182,12 +205,22 @@ class ConnectionAuthenticator(
 
     /**
      * Consumes the nonce for [deviceId] (on any attempt) and verifies
-     * [proof] against it. Returns false when there is no pending nonce, the
-     * secret is missing, or the proof does not match.
+     * [proof] against it, in the [lock] domain when [lock] is true and the
+     * unlock domain otherwise. Returns false when there is no pending nonce,
+     * the secret is missing, or the proof does not match.
      */
-    fun verifyAndConsume(deviceId: String, secret: ByteArray?, proof: ByteArray): Boolean {
+    fun verifyAndConsume(
+        deviceId: String,
+        secret: ByteArray?,
+        proof: ByteArray,
+        lock: Boolean = false
+    ): Boolean {
         val nonce = synchronized(this) { pendingNonces.remove(deviceId) } ?: return false
         if (secret == null) return false
-        return BleAuth.verifyConnectionProof(secret, nonce, proof)
+        return if (lock) {
+            BleAuth.verifyLockProof(secret, nonce, proof)
+        } else {
+            BleAuth.verifyConnectionProof(secret, nonce, proof)
+        }
     }
 }

@@ -522,7 +522,8 @@ class BleUnlockController(
             }
             val nowMs = clockMs()
             val code: Int
-            if (value.size != COMMAND_PAYLOAD_SIZE || value[0] != COMMAND_UNLOCK) {
+            val command = if (value.size == COMMAND_PAYLOAD_SIZE) value[0] else null
+            if (command != COMMAND_UNLOCK && command != COMMAND_LOCK) {
                 code = RESULT_MALFORMED
                 lastResultCode = code
                 lastRequest = BleLastRequest(
@@ -535,8 +536,9 @@ class BleUnlockController(
                 )
             } else {
                 val proof = value.copyOfRange(1, COMMAND_PAYLOAD_SIZE)
+                val lock = command == COMMAND_LOCK
                 val authOk = authenticator.verifyAndConsume(
-                    device.address, secretBytesCache, proof
+                    device.address, secretBytesCache, proof, lock = lock
                 )
                 if (!authOk) {
                     gate.recordAuthFailure(nowMs)
@@ -552,7 +554,11 @@ class BleUnlockController(
                     )
                 } else {
                     gate.recordAuthSuccess()
-                    code = evaluateAndActuate(UnlockSource.CONNECTION, nowMs, authOk = true)
+                    code = if (lock) {
+                        evaluateAndLock(UnlockSource.CONNECTION, nowMs, authOk = true)
+                    } else {
+                        evaluateAndActuate(UnlockSource.CONNECTION, nowMs, authOk = true)
+                    }
                 }
             }
             notifyStatus(code, device)
@@ -648,6 +654,72 @@ class BleUnlockController(
             source = source,
             atMs = nowMs,
             gateDecision = decision,
+            authOk = authOk,
+            actuatorResult = actuatorResult,
+            resultCode = code
+        )
+        return code
+    }
+
+    /**
+     * Runs the lock gate for an authenticated lock request and, when
+     * allowed, the actuator's lock command. Records [lastRequest] and
+     * returns the protocol result code.
+     */
+    private fun evaluateAndLock(source: UnlockSource, nowMs: Long, authOk: Boolean): Int {
+        val snapshot = vehicleSnapshot()
+        val decision = LockGate.evaluate(
+            LockGateInput(
+                source = source,
+                connectionEnabled = currentConfig.connectionUnlockEnabled,
+                proximityEnabled = currentConfig.proximityUnlockEnabled,
+                secretProvisioned = secretBytesCache != null,
+                lockedOut = gate.isLockedOut(nowMs),
+                locked = snapshot.locked,
+                speedKmh = snapshot.speedKmh,
+                vehicleState = snapshot.vehicleState,
+                canFresh = snapshot.canFresh
+            )
+        )
+        if (!decision.allowed) {
+            val code = RESULT_DENIED_INTERLOCK
+            lastResultCode = code
+            lastRequest = BleLastRequest(
+                source = source,
+                atMs = nowMs,
+                gateDecision = null,
+                authOk = authOk,
+                actuatorResult = null,
+                resultCode = code
+            )
+            Log.i(TAG, "BLE lock denied: source=$source reason=${decision.denyReason} code=$code")
+            return code
+        }
+        var actuatorThrew = false
+        val actuatorResult = try {
+            actuator.requestLock(source, nowMs)
+        } catch (error: Exception) {
+            actuatorThrew = true
+            recordError("BLE lock actuator failed: ${error.message}")
+            UnlockActuatorResult.FAILED
+        }
+        if (actuatorResult == UnlockActuatorResult.FAILED && !actuatorThrew) {
+            val reason = actuator.lastError()
+            recordError(
+                if (reason != null) {
+                    "BLE lock actuator failed: $reason"
+                } else {
+                    "BLE lock actuator failed"
+                }
+            )
+        }
+        Log.i(TAG, "BLE lock actuator result: source=$source result=$actuatorResult")
+        val code = resultCodeForActuator(actuatorResult)
+        lastResultCode = code
+        lastRequest = BleLastRequest(
+            source = source,
+            atMs = nowMs,
+            gateDecision = null,
             authOk = authOk,
             actuatorResult = actuatorResult,
             resultCode = code
@@ -960,6 +1032,9 @@ class BleUnlockController(
             UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
         const val COMMAND_UNLOCK: Byte = 0x01
+
+        /** Command byte: lock request (proof in the `lock-v1` domain). */
+        const val COMMAND_LOCK: Byte = 0x02
         const val COMMAND_PAYLOAD_SIZE = 1 + BleAuth.PROOF_BYTES
         const val PROXIMITY_SERVICE_DATA_BYTES = BleAuth.COUNTER_BYTES + BleAuth.TOKEN_BYTES
 

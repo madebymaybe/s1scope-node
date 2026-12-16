@@ -68,9 +68,9 @@ import java.util.concurrent.atomic.AtomicReference
  * there), while the latch wait happens on the calling (handler) thread,
  * following the proven probe pattern.
  *
- * Only the unlock ordinal is ever sent by [requestUnlock]; the lock
- * ordinal is recorded ([COMMAND_ORDINAL_LOCK]) for documentation/future
- * use and is never written here.
+ * [requestUnlock] sends the unlock ordinal (1); [requestLock] sends the lock
+ * ordinal (2) and confirms the opposite `0x144` transition. Both share the
+ * same bind/commander/parcel path; the ordinal is the only difference.
  *
  * Phase 2b — vehicle wake. The stock unlock command is ignored while the
  * vehicle is asleep, so when [canFreshProvider] is false at dispatch and a
@@ -103,8 +103,8 @@ class BinderUnlockActuator(
 
     private val appContext: Context = context.applicationContext
 
-    /** Serializes whole unlock requests (bind + dispatch + confirmation). */
-    private val requestLock = Any()
+    /** Serializes whole unlock/lock requests (bind + dispatch + confirmation). */
+    private val requestMutex = Any()
 
     /** Guards short binding-state mutations only; never held across waits. */
     private val stateLock = Any()
@@ -132,19 +132,30 @@ class BinderUnlockActuator(
 
     override fun lastError(): String? = lastErrorValue
 
-    override fun requestUnlock(source: UnlockSource, nowMs: Long): UnlockActuatorResult {
+    override fun requestUnlock(source: UnlockSource, nowMs: Long): UnlockActuatorResult =
+        requestCommand(source, nowMs, COMMAND_ORDINAL_UNLOCK, expectedLocked = false)
+
+    override fun requestLock(source: UnlockSource, nowMs: Long): UnlockActuatorResult =
+        requestCommand(source, nowMs, COMMAND_ORDINAL_LOCK, expectedLocked = true)
+
+    private fun requestCommand(
+        source: UnlockSource,
+        nowMs: Long,
+        ordinal: Int,
+        expectedLocked: Boolean
+    ): UnlockActuatorResult {
         // Defensive guard: the latch wait below needs the main looper free to
         // deliver the bind, and blocking the main thread would ANR. The
         // controller calls us from its dedicated handler thread.
         if (Looper.myLooper() == Looper.getMainLooper()) {
             recordError(
-                "BinderUnlockActuator.requestUnlock called on the main thread; " +
+                "BinderUnlockActuator.requestCommand called on the main thread; " +
                     "refusing blocking bind wait"
             )
             return UnlockActuatorResult.FAILED
         }
         val result = try {
-            synchronized(requestLock) {
+            synchronized(requestMutex) {
                 // CAN freshness is sampled once per request, before any
                 // binder work. Stale CAN (parked/asleep vehicle) runs the
                 // Phase-2b wake step first; the same sample selects the
@@ -154,7 +165,7 @@ class BinderUnlockActuator(
                 val commander = ensureConnected()
                 if (commander == null) {
                     UnlockActuatorResult.FAILED
-                } else if (!dispatchUnlockCommand(commander, source)) {
+                } else if (!dispatchCommand(commander, source, ordinal)) {
                     UnlockActuatorResult.FAILED
                 } else {
                     // Successful transact: clear any stale failure, then poll
@@ -165,13 +176,15 @@ class BinderUnlockActuator(
                             UnlockConfirmationPoll.timeoutMsFor(canFreshAtDispatch)
                         Log.i(
                             TAG,
-                            "awaiting unlock confirmation: canFreshAtDispatch=" +
-                                "$canFreshAtDispatch timeoutMs=$confirmationTimeoutMs " +
+                            "awaiting confirmation: expectedLocked=$expectedLocked " +
+                                "canFreshAtDispatch=$canFreshAtDispatch " +
+                                "timeoutMs=$confirmationTimeoutMs " +
                                 "canFreshAfterDispatch=${canFreshProvider()}"
                         )
                         awaitUnlockConfirmation(
                             lockedProvider,
-                            timeoutMs = confirmationTimeoutMs
+                            timeoutMs = confirmationTimeoutMs,
+                            expectedLocked = expectedLocked
                         )
                     } catch (error: Exception) {
                         // Confirmation sampling failed after a successful
@@ -530,31 +543,35 @@ class BinderUnlockActuator(
      * client verbatim — no extra writes. Returns false (with
      * [lastErrorValue] set) on any failure; never throws.
      */
-    private fun dispatchUnlockCommand(commanderBinder: IBinder, source: UnlockSource): Boolean {
+    private fun dispatchCommand(
+        commanderBinder: IBinder,
+        source: UnlockSource,
+        ordinal: Int
+    ): Boolean {
         val data = Parcel.obtain()
         val reply = Parcel.obtain()
         try {
             data.writeInterfaceToken(ICOMMANDER_SERVICE_DESCRIPTOR)
             data.writeInt(FIRST_WRITE_INT)
-            data.writeInt(COMMAND_ORDINAL_UNLOCK)
+            data.writeInt(ordinal)
             val transactResult = commanderBinder.transact(
                 TRANSACTION_SEND_CLOUD_COMMAND_TO_SCOOTER, data, reply, 0
             )
             if (!transactResult) {
-                recordError("unlock command failed: transact(tx5) returned false")
+                recordError("vehicle command failed: transact(tx5) returned false ordinal=$ordinal")
                 return false
             }
             reply.readException()
             Log.i(
                 TAG,
-                "unlock command dispatched via tx$TRANSACTION_SEND_CLOUD_COMMAND_TO_SCOOTER " +
-                    "ordinal=$COMMAND_ORDINAL_UNLOCK source=$source (awaiting confirmation)"
+                "vehicle command dispatched via tx$TRANSACTION_SEND_CLOUD_COMMAND_TO_SCOOTER " +
+                    "ordinal=$ordinal source=$source (awaiting confirmation)"
             )
             return true
         } catch (error: Exception) {
             recordError(
-                "unlock command failed type=${error.javaClass.name} " +
-                    "message=${error.message}"
+                "vehicle command failed type=${error.javaClass.name} " +
+                    "ordinal=$ordinal message=${error.message}"
             )
             return false
         } finally {
@@ -674,8 +691,7 @@ class BinderUnlockActuator(
         /** Command ordinals (second `writeInt`): unlock. */
         const val COMMAND_ORDINAL_UNLOCK = 1
 
-        /** Command ordinals (second `writeInt`): lock. Recorded for
-         *  completeness; never sent by this unlock-only actuator. */
+        /** Command ordinals (second `writeInt`): lock. */
         const val COMMAND_ORDINAL_LOCK = 2
 
         /**

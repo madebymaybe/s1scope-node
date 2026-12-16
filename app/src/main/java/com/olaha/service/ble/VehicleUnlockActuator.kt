@@ -88,18 +88,20 @@ object UnlockConfirmationPoll {
 }
 
 /**
- * Polls [lockedProvider] until the vehicle reports unlocked
- * (`locked == false`, i.e. the `0x144` lock-state transition observed via
- * `StateStore.locked`), then returns [UnlockActuatorResult.CONFIRMED].
+ * Polls [lockedProvider] until the vehicle reports [expectedLocked]
+ * (`false` = unlocked, the default; `true` = locked for a lock command), i.e.
+ * the `0x144` lock-state transition observed via `StateStore.locked`, then
+ * returns [UnlockActuatorResult.CONFIRMED].
  *
  * The provider is checked immediately, then every [pollIntervalMs] (the
  * final sleep is truncated at the deadline) until [timeoutMs] has elapsed.
  * Callers select [timeoutMs] for the CAN freshness at dispatch via
  * [UnlockConfirmationPoll.timeoutMsFor] (8 s fresh; 20 s stale, allowing
  * the vehicle to wake and execute the command).
- * A still-locked (`true`) or unknown (`null`) state at the deadline returns
- * [UnlockActuatorResult.DISPATCHED_UNCONFIRMED]: the command was already
- * dispatched successfully, so this is not a [UnlockActuatorResult.FAILED].
+ * A state other than [expectedLocked] (including unknown `null`) at the
+ * deadline returns [UnlockActuatorResult.DISPATCHED_UNCONFIRMED]: the command
+ * was already dispatched successfully, so this is not a
+ * [UnlockActuatorResult.FAILED].
  *
  * This is a blocking poll on the calling thread; callers must not invoke it
  * on the Android main thread. [monotonicMs] and [sleepMs] are injectable so
@@ -112,9 +114,10 @@ fun awaitUnlockConfirmation(
     timeoutMs: Long = UnlockConfirmationPoll.TIMEOUT_MS,
     pollIntervalMs: Long = UnlockConfirmationPoll.POLL_INTERVAL_MS,
     monotonicMs: () -> Long = { System.nanoTime() / 1_000_000L },
-    sleepMs: (Long) -> Unit = { Thread.sleep(it) }
+    sleepMs: (Long) -> Unit = { Thread.sleep(it) },
+    expectedLocked: Boolean = false
 ): UnlockActuatorResult {
-    if (lockedProvider() == false) return UnlockActuatorResult.CONFIRMED
+    if (lockedProvider() == expectedLocked) return UnlockActuatorResult.CONFIRMED
     val startMs = monotonicMs()
     while (true) {
         val elapsedMs = monotonicMs() - startMs
@@ -126,7 +129,7 @@ fun awaitUnlockConfirmation(
             Thread.currentThread().interrupt()
             return UnlockActuatorResult.DISPATCHED_UNCONFIRMED
         }
-        if (lockedProvider() == false) return UnlockActuatorResult.CONFIRMED
+        if (lockedProvider() == expectedLocked) return UnlockActuatorResult.CONFIRMED
     }
 }
 
@@ -143,6 +146,13 @@ fun awaitUnlockConfirmation(
  */
 interface VehicleUnlockActuator {
     fun requestUnlock(source: UnlockSource, nowMs: Long): UnlockActuatorResult
+
+    /**
+     * Lock counterpart of [requestUnlock]: same threading contract and the
+     * same result semantics ([UnlockActuatorResult.CONFIRMED] only when the
+     * vehicle was observed locked afterwards).
+     */
+    fun requestLock(source: UnlockSource, nowMs: Long): UnlockActuatorResult
 
     /**
      * Releases any held resources (for the binder actuator: unbinds the
