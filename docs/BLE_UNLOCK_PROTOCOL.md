@@ -62,7 +62,9 @@ fallback.
 
 ## UUIDs
 
-Fixed random v4 UUIDs (constants in `BleUnlockController`):
+Constants in `BleUnlockController`. The GATT service/characteristic UUIDs
+are fixed random v4 UUIDs; the proximity service UUID is instead a 16-bit
+UUID (see [Proximity flow](#proximity-flow)):
 
 | Role | UUID |
 |---|---|
@@ -71,7 +73,7 @@ Fixed random v4 UUIDs (constants in `BleUnlockController`):
 | Command characteristic | `472f5a69-392c-4d54-a56d-8780a8093d33` |
 | Status characteristic | `67a1c98f-bedd-40c8-b2ee-b9b0785b3573` |
 | Client Characteristic Configuration (CCCD, standard) | `00002902-0000-1000-8000-00805f9b34fb` |
-| Proximity service (phone advertises this UUID) | `f168e84f-e3ad-430e-ad43-825296b11362` |
+| Proximity service (phone advertises this UUID) | `0000fea1-0000-1000-8000-00805f9b34fb` (16-bit UUID `0xFEA1` in Bluetooth-base canonical form) |
 
 ## GATT characteristics
 
@@ -144,8 +146,28 @@ failures are only counted when a well-formed proof fails verification.
 
 ## Proximity flow
 
-The **phone** advertises (the scooter only scans). The phone must include,
-as **service data for the proximity service UUID**, exactly 20 bytes:
+The **phone** advertises (the scooter only scans). The phone advertises
+with **legacy advertising** — `AdvertiseSettings` /
+`BluetoothLeAdvertiser.startAdvertising`, i.e. the classic 31-byte legacy
+payload — under the 16-bit proximity service UUID `0xFEA1`
+(`0000fea1-0000-1000-8000-00805f9b34fb`, the Bluetooth-base canonical form
+of that 16-bit UUID). It must **not** use extended advertising: extended
+advertising is unsupported on some phones (on the user's Pixel it fails
+with Error 4), and a 128-bit UUID list element for the service UUID plus
+the 20-byte service data would not fit a 31-byte legacy payload anyway.
+
+Legacy byte budget (≤ 31 bytes total):
+
+| Element | Bytes |
+|---|---:|
+| Flags | ≤ 3 |
+| Service UUID list (16-bit `0xFEA1`: length + type + 2-byte UUID) | 4 |
+| Service data (length + type + 2-byte UUID + 20-byte payload) | 24 |
+| **Total** | **≤ 31** |
+
+The phone must include, as **service data for the proximity service UUID**,
+exactly 20 bytes (token/auth format unchanged by the advertising-mode and
+UUID-width change):
 
 ```
 counter[8] || token[12]
@@ -160,8 +182,14 @@ counter will be permanently rejected as stale).
 
 Scooter side (`BleUnlockController` scan callback, `BleAuth`):
 
-- Scan filter matches only the proximity service UUID; scan mode is
-  `SCAN_MODE_LOW_POWER`.
+- Scan filter (`ScanFilter.setServiceUuid(ParcelUuid(PROXIMITY_SERVICE_UUID))`)
+  matches only the proximity service UUID; scan mode is
+  `SCAN_MODE_LOW_POWER`. The 16-bit UUID needs no scanner-side special
+  casing: `ParcelUuid` equality is by UUID value, the framework expands
+  short UUIDs to the Bluetooth-base canonical form
+  (`0000fea1-0000-1000-8000-00805f9b34fb`), and the callback extracts the
+  payload with `getServiceData(ParcelUuid(PROXIMITY_SERVICE_UUID))` exactly
+  as before.
 - Service data that is not exactly 20 bytes is ignored.
 - The token is verified in constant time and accepted only if
   `counter > lastAcceptedCounter`. On acceptance the new counter is

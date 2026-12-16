@@ -759,6 +759,11 @@ class BleUnlockController(
         }.also { scanCallback = it }
 
         try {
+            // PROXIMITY_SERVICE_UUID is a 16-bit UUID (0xFEA1) in Bluetooth-base
+            // canonical form. ParcelUuid equality is by UUID value and the
+            // framework expands short UUIDs to that canonical form, so the
+            // filter (and the getServiceData lookup in handleScanResult)
+            // match the phone's legacy advertisement unchanged.
             val filter = ScanFilter.Builder()
                 .setServiceUuid(ParcelUuid(PROXIMITY_SERVICE_UUID))
                 .build()
@@ -857,7 +862,11 @@ class BleUnlockController(
     companion object {
         private const val TAG = "OlaBleUnlock"
 
-        // Fixed random v4 UUIDs; documented in docs/BLE_UNLOCK_PROTOCOL.md.
+        // GATT UUIDs below are fixed random v4 UUIDs; documented in
+        // docs/BLE_UNLOCK_PROTOCOL.md. The proximity UUID is instead a
+        // 16-bit UUID (0xFEA1) written in Bluetooth-base canonical form, so
+        // the phone's legacy (31-byte) advertisement fits: a 128-bit UUID
+        // list element plus 20-byte service data would not.
         val GATT_SERVICE_UUID: UUID =
             UUID.fromString("f3f9d4f9-59a1-43a0-ad0b-b8f68a5a5af6")
         val CHALLENGE_UUID: UUID =
@@ -867,7 +876,7 @@ class BleUnlockController(
         val STATUS_UUID: UUID =
             UUID.fromString("67a1c98f-bedd-40c8-b2ee-b9b0785b3573")
         val PROXIMITY_SERVICE_UUID: UUID =
-            UUID.fromString("f168e84f-e3ad-430e-ad43-825296b11362")
+            UUID.fromString("0000fea1-0000-1000-8000-00805f9b34fb")
         val CCCD_UUID: UUID =
             UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
