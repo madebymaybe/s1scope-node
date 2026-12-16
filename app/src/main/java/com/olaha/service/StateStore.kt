@@ -4,6 +4,26 @@ import org.json.JSONObject
 import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicLong
 
+/**
+ * Immutable snapshot of the three vehicle values the BLE unlock gate
+ * (`UnlockGate`) interlocks on: lock state, speed and vehicle state.
+ *
+ * [StateStore.gateStateSnapshot] captures one; [StateStore.restoreGateState]
+ * restores one into still-null fields; and
+ * [StateStore.Companion.gatePersistNeeded] decides whether moving from one
+ * snapshot to another is a persistable change (see its KDoc). Keeping the
+ * triple as one value lets the caller compare a decoded frame's before/after
+ * state without re-deriving the persist rules. CAN freshness and the
+ * persisted saved-at timestamp are deliberately not part of this snapshot:
+ * freshness is computed live by [StateStore.telemetryFresh], and the
+ * timestamp belongs to the persistence layer (`TelemetryService`).
+ */
+data class GateStateSnapshot(
+    val locked: Boolean?,
+    val speedKmh: Double?,
+    val vehicleState: String?
+)
+
 class StateStore {
     private val sleepTrickleIds = setOf(0x6D2, 0x643, 0x6DB, 0x66D, 0x65D)
     private val telemetryTimeoutNanos = 15_000_000_000L
@@ -312,6 +332,64 @@ class StateStore {
         batteryPercent = value
         batteryPercentSource = "Display_SoC"
         batteryPriority = 4
+    }
+
+    /**
+     * Restores the BLE unlock gate's last-known values (persisted before a
+     * process restart; see `TelemetryService`) into whichever fields are
+     * still null, mirroring [restoreDisplaySoc]'s "ignore invalid input"
+     * stance: null inputs, a non-finite speed (NaN/unknown speed must stay
+     * unknown so the gate keeps failing closed) and a blank vehicle state
+     * are all ignored. A field that already holds a live CAN-derived value
+     * is never overwritten — restored state only fills the gaps a restart
+     * left while the vehicle CAN was asleep, and the next live frame
+     * replaces it as usual.
+     */
+    @Synchronized
+    fun restoreGateState(locked: Boolean?, speedKmh: Double?, vehicleState: String?) {
+        if (this.locked == null && locked != null) this.locked = locked
+        if (this.speedKmh == null && speedKmh != null && speedKmh.isFinite()) {
+            this.speedKmh = speedKmh
+        }
+        if (this.vehicleState == null && !vehicleState.isNullOrBlank()) {
+            this.vehicleState = vehicleState
+        }
+    }
+
+    /** Current gate inputs as one consistent snapshot. */
+    @Synchronized
+    fun gateStateSnapshot(): GateStateSnapshot = GateStateSnapshot(locked, speedKmh, vehicleState)
+
+    /**
+     * Whether the current gate inputs differ from [previous] by a
+     * persistable change (see [gatePersistNeeded]). Lets the caller persist
+     * only on meaningful transitions instead of writing on every frame —
+     * the 0x144 lock frame arrives at ~5 Hz and speed frames are frequent
+     * while riding.
+     */
+    @Synchronized
+    fun hasGateStateChangeSince(previous: GateStateSnapshot): Boolean =
+        gatePersistNeeded(previous, gateStateSnapshot())
+
+    companion object {
+        /**
+         * Whether moving from [previous] to [current] should be persisted
+         * to survive a process restart. True exactly when:
+         * - `locked` changed (including to/from null), or
+         * - `vehicleState` changed (including to/from null), or
+         * - `speedKmh` crossed to or from exactly 0.0.
+         *
+         * Speed is compared by zero-ness only (`speed == 0.0`; null and
+         * NaN both count as not-zero, and -0.0 counts as zero), so
+         * non-zero-to-non-zero movement while riding and repeated
+         * identical lock/state frames never trigger a write. The caller
+         * persists the whole current snapshot (not just the changed
+         * field) with one saved-at timestamp.
+         */
+        fun gatePersistNeeded(previous: GateStateSnapshot, current: GateStateSnapshot): Boolean =
+            previous.locked != current.locked ||
+                previous.vehicleState != current.vehicleState ||
+                (previous.speedKmh == 0.0) != (current.speedKmh == 0.0)
     }
 
     @Synchronized

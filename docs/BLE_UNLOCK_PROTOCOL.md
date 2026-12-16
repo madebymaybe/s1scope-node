@@ -290,6 +290,29 @@ on every unknown: unknown lock state, unknown/non-zero speed and known
 non-parked state all deny — only *known*-locked, *known*-stationary
 last-known state passes.
 
+**Persisted last-known gate state.** The stale path above reads the
+last-known values retained in `StateStore`, which are lost on a process
+restart — after a restart with the vehicle CAN asleep they are all null,
+so the stale rule could never pass until the vehicle next wakes. To
+survive restarts, the gate inputs are also persisted in the
+`ola_telemetry` SharedPreferences (`ble_unlock_gate_locked`,
+`ble_unlock_gate_speed_kmh`, `ble_unlock_gate_vehicle_state`, plus
+`ble_unlock_gate_saved_at_ms`). Writes are change-only: one `apply()` of
+the whole snapshot with a fresh saved-at fires only when a decoded frame
+changes `locked`, changes `vehicleState`, or moves `speedKmh` to/from
+exactly `0.0` — repeated `0x144` lock frames (~5 Hz) and
+non-zero-to-non-zero speed updates while riding never write. On startup
+the persisted snapshot is restored into `StateStore` **only if it was
+saved within the last 48 hours**, and only into fields that are still
+null, so live CAN values always win; older snapshots (or an
+invalid/future saved-at) are ignored and the stale path then fails closed
+on the null fields as before. The 48 h window is a trust bound on
+last-known state, not a freshness extension: within it `canFresh` stays
+false while asleep and the same stale-path checks 5–8 apply unchanged to
+the restored values, and frames that merely confirm the restored values
+do not refresh the saved-at (confirmation is not a change), so the
+window always ages from the last actual transition.
+
 Auth outcomes are fed in separately: failures increment the consecutive
 count (5th failure starts the lockout; failures during an active lockout
 do not extend it, and lockout expiry resets the count), a success resets

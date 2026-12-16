@@ -93,6 +93,11 @@ class TelemetryService : Service() {
                 ?.getFloat(KEY_DISPLAY_SOC, Float.NaN)
                 ?.toDouble()
         )
+        // BLE unlock gate last-known state: lets the stale-CAN gate rule
+        // pass after a restart while the vehicle CAN is asleep, instead of
+        // denying on null fields until the vehicle next wakes. Restored
+        // only within the 48 h trust window (see restorePersistedGateState).
+        restorePersistedGateState()
         pairingCodes = pairingCodeManager(this)
         if (pairingCodes.currentCode() == null) {
             Log.e(TAG, "pairing code unavailable: pairing state could not be persisted")
@@ -577,7 +582,95 @@ class TelemetryService : Service() {
         }
     }
 
+    /**
+     * Restores the persisted BLE unlock gate state (`locked`, `speedKmh`,
+     * `vehicleState`) into [state], but only when it was saved within the
+     * last 48 hours: after a restart with the vehicle CAN asleep the fields
+     * are null and the stale-CAN gate rule (`locked == true` and speed
+     * exactly 0.0) could never pass until the vehicle next wakes. Older
+     * snapshots (or an invalid/future saved-at) are ignored and the stale
+     * path fails closed on the null fields as before. Restoration only
+     * fills still-null fields (see [StateStore.restoreGateState]), so live
+     * CAN values always win. Logs record only the fact and which fields
+     * were known — never the persisted values themselves.
+     */
+    private fun restorePersistedGateState() {
+        val prefs = try {
+            getSharedPreferences(PREFS, MODE_PRIVATE)
+        } catch (_: Exception) {
+            Log.w(TAG, "persisted BLE unlock gate state unreadable; starting without it")
+            return
+        }
+        try {
+            if (!prefs.contains(KEY_GATE_SAVED_AT_MS)) return
+            val savedAtMs = prefs.getLong(KEY_GATE_SAVED_AT_MS, 0L)
+            val ageMs = System.currentTimeMillis() - savedAtMs
+            if (savedAtMs <= 0L || ageMs < 0L || ageMs > GATE_STATE_MAX_AGE_MS) {
+                Log.i(TAG, "persisted BLE unlock gate state ignored: saved-at not within the last 48 hours")
+                return
+            }
+            val locked = if (prefs.contains(KEY_GATE_LOCKED)) {
+                prefs.getBoolean(KEY_GATE_LOCKED, false)
+            } else {
+                null
+            }
+            val speedKmh = if (prefs.contains(KEY_GATE_SPEED_KMH)) {
+                prefs.getFloat(KEY_GATE_SPEED_KMH, Float.NaN).toDouble().takeIf { it.isFinite() }
+            } else {
+                null
+            }
+            val vehicleState = prefs.getString(KEY_GATE_VEHICLE_STATE, null)
+            state.restoreGateState(locked, speedKmh, vehicleState)
+            Log.i(
+                TAG,
+                "restored persisted BLE unlock gate state " +
+                    "(lockedKnown=${locked != null}, speedKnown=${speedKmh != null}, " +
+                    "vehicleStateKnown=${vehicleState != null})"
+            )
+        } catch (_: Exception) {
+            Log.w(TAG, "persisted BLE unlock gate state unreadable; starting without it")
+        }
+    }
+
+    /**
+     * Persists the current gate snapshot when [apply] changed it in a
+     * persistable way (see [StateStore.gatePersistNeeded]: `locked`
+     * changed, `vehicleState` changed, or `speedKmh` crossed to/from
+     * exactly 0.0). One `apply()` writes the whole snapshot plus a fresh
+     * saved-at, so the timestamp always describes the triple as a unit;
+     * fields currently unknown are removed rather than left stale from an
+     * earlier write. Repeated identical frames (0x144 at ~5 Hz, non-zero
+     * speed updates while riding) never reach the write.
+     */
+    private fun persistGateStateIfChanged(previous: GateStateSnapshot) {
+        val current = state.gateStateSnapshot()
+        if (!StateStore.gatePersistNeeded(previous, current)) return
+        try {
+            val editor = getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+            if (current.locked != null) {
+                editor.putBoolean(KEY_GATE_LOCKED, current.locked)
+            } else {
+                editor.remove(KEY_GATE_LOCKED)
+            }
+            if (current.speedKmh != null && current.speedKmh.isFinite()) {
+                editor.putFloat(KEY_GATE_SPEED_KMH, current.speedKmh.toFloat())
+            } else {
+                editor.remove(KEY_GATE_SPEED_KMH)
+            }
+            if (!current.vehicleState.isNullOrBlank()) {
+                editor.putString(KEY_GATE_VEHICLE_STATE, current.vehicleState)
+            } else {
+                editor.remove(KEY_GATE_VEHICLE_STATE)
+            }
+            editor.putLong(KEY_GATE_SAVED_AT_MS, System.currentTimeMillis())
+            editor.apply()
+        } catch (_: Exception) {
+            Log.w(TAG, "persisted BLE unlock gate state could not be written; telemetry continues")
+        }
+    }
+
     private fun apply(frame: DecodedFrame, receivedAt: String) {
+        val gateBefore = state.gateStateSnapshot()
         state.lastFrame = "0x${frame.id.toString(16)}"
         val s = frame.signals
         state.recordSocFrame(frame.id, s)
@@ -737,6 +830,11 @@ class TelemetryService : Service() {
             state.updateCellVoltages(s)
         }
         state.updatedAt = receivedAt
+        // Persist the gate snapshot only on a persistable transition (see
+        // persistGateStateIfChanged): this runs per decoded frame, but the
+        // SharedPreferences write fires at most on lock/state changes and
+        // speed zero-crossings.
+        persistGateStateIfChanged(gateBefore)
         // Publish one immutable view for the companion sampler. Cheap in-memory
         // copy; all queue I/O happens on the sampler's own coroutine.
         snapshots.captureFrom(state)
@@ -826,6 +924,14 @@ class TelemetryService : Service() {
         private const val PREFS = "ola_telemetry"
         private const val KEY = "api_key"
         private const val KEY_DISPLAY_SOC = "display_soc_percent"
+        // Persisted BLE unlock gate state (see restorePersistedGateState):
+        // the last-known locked/speedKmh/vehicleState triple plus when it
+        // was saved, restored across restarts only within the trust window.
+        private const val KEY_GATE_LOCKED = "ble_unlock_gate_locked"
+        private const val KEY_GATE_SPEED_KMH = "ble_unlock_gate_speed_kmh"
+        private const val KEY_GATE_VEHICLE_STATE = "ble_unlock_gate_vehicle_state"
+        private const val KEY_GATE_SAVED_AT_MS = "ble_unlock_gate_saved_at_ms"
+        private const val GATE_STATE_MAX_AGE_MS = 48L * 60L * 60L * 1000L
         private val CAN_IDS = listOf(
             850, 851, 323, 787, 0x11C, 0x120, 0x140, 0x150, 0x15B, 0x160,
             0x170, 0x180, 0x190, 0x1A4, 0x1A5, 0x1A6, 0x1A7, 0x1A8, 0x1A9,
