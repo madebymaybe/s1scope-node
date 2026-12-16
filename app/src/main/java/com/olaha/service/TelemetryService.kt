@@ -34,6 +34,7 @@ import com.olaha.service.companion.RelayTransport
 import com.olaha.service.companion.SnapshotStateStore
 import com.olaha.service.companion.SyncStateStore
 import com.olaha.service.companion.SyncStatus
+import com.olaha.service.ble.BinderUnlockActuator
 import com.olaha.service.ble.BleConfigStore
 import com.olaha.service.ble.BleUnlockController
 import com.olaha.service.ble.BleUnlockStatus
@@ -60,7 +61,13 @@ class TelemetryService : Service() {
     private lateinit var decoder: CanDecoder
     private var api: ApiServer? = null
     private var nsd: NsdAdvertiser? = null
-    private var channel: ManagedChannel? = null
+    /** The wifican channel of the CAN loop; also read by [canWake] from the BLE thread. */
+    @Volatile private var channel: ManagedChannel? = null
+    /**
+     * Phase 2b vehicle wake before a BLE unlock on a stale (asleep) CAN
+     * bus. Reuses the CAN loop's channel; see `CanWake`.
+     */
+    private val canWake = GrpcCanWake(channelProvider = { channel }, scope = scope)
     private var locationSampler: LocationSampler? = null
     private lateinit var pairingCodes: PairingCodeManager
     private val companionLock = Any()
@@ -420,28 +427,42 @@ class TelemetryService : Service() {
     private fun startBleUnlockNow() {
         if (bleShutdown) return
         try {
-            val controller = bleController ?: BleUnlockController(
-                context = this,
-                vehicleSnapshot = {
-                    // BleVehicleSnapshot carries exactly the UnlockGate inputs:
-                    // locked/speedKmh/vehicleState plus `canFresh`.
-                    // `connected` is not mapped separately because
-                    // telemetryFresh() already requires it (see
-                    // StateStore.refreshAvailability), and `charging` is not
-                    // an UnlockGate input in the reference slice, so it is
-                    // intentionally not consumed here.
-                    BleVehicleSnapshot(
-                        locked = state.locked,
-                        speedKmh = state.speedKmh,
-                        vehicleState = state.vehicleState,
-                        canFresh = state.telemetryFresh()
-                    )
-                }
-            ).also { bleController = it }
+            val controller = bleController ?: createBleUnlockController().also { bleController = it }
             controller.start()
         } catch (error: Exception) {
             Log.w(TAG, "BLE unlock failed to start; telemetry continues", error)
         }
+    }
+
+    private fun createBleUnlockController(): BleUnlockController {
+        // BleVehicleSnapshot carries exactly the UnlockGate inputs:
+        // locked/speedKmh/vehicleState plus `canFresh`.
+        // `connected` is not mapped separately because
+        // telemetryFresh() already requires it (see
+        // StateStore.refreshAvailability), and `charging` is not
+        // an UnlockGate input in the reference slice, so it is
+        // intentionally not consumed here.
+        val vehicleSnapshot: () -> BleVehicleSnapshot = {
+            BleVehicleSnapshot(
+                locked = state.locked,
+                speedKmh = state.speedKmh,
+                vehicleState = state.vehicleState,
+                canFresh = state.telemetryFresh()
+            )
+        }
+        return BleUnlockController(
+            context = this,
+            vehicleSnapshot = vehicleSnapshot,
+            // Same actuator wiring as the controller's default (lock state and
+            // CAN freshness from the snapshot), plus the Phase-2b wake
+            // source: a stale-CAN (asleep) vehicle is woken before tx2/tx5.
+            actuator = BinderUnlockActuator(
+                context = this,
+                lockedProvider = { vehicleSnapshot().locked },
+                canFreshProvider = { vehicleSnapshot().canFresh },
+                canWake = canWake
+            )
+        )
     }
 
     /** Stops only BLE advertising/scanning/GATT; telemetry is untouched. */
@@ -871,6 +892,9 @@ class TelemetryService : Service() {
         synchronized(companionLock) { companionShutdown = true }
         bleShutdown = true
         stopBleUnlock()
+        // Refuse further vehicle-wake requests; the CAN loop's channel is
+        // shut down and the scope cancelled below.
+        canWake.stop()
         // TEMPORARY DEBUG: flush/close any in-progress CAN capture.
         canCapture?.stop()
         stopCompanionJobs()

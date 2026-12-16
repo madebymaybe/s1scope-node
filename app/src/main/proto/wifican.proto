@@ -1,10 +1,21 @@
 // Protocol definitions for the scooter's wifican gRPC service.
 // Adapted from Axiom (https://codeberg.org/pitzel/axiom), GPL-3.0.
-// This copy intentionally omits WriteCanFrame, WriteCanStream, and
-// ExecuteADBCommand.
+//
+// This copy intentionally omits WriteCanStream, ExecuteADBCommand, and every
+// other upstream RPC except the read paths (Init, ReadCanStream,
+// CanDumpStream) and WriteCanFrame.
+//
+// WriteCanFrame was omitted until Phase 2b and is now included deliberately
+// for exactly one purpose: sending the fixed vehicle-wake frame (CAN id
+// 0x6D1 `VCU_Features`, `ALL_WAKEUP = 1`) before a BLE unlock while the
+// vehicle CAN bus is asleep. The app sends no other CAN frame through this
+// RPC; the frame is built only by `CanWakeFrame.encode()` (CanWake.kt). See
+// docs/BLE_UNLOCK_PROTOCOL.md, "Phase 2b - vehicle wake".
 
 syntax = "proto3";
+
 package wifican;
+
 import "google/protobuf/empty.proto";
 
 enum RespStatus {
@@ -12,11 +23,20 @@ enum RespStatus {
   RESP_SUCCESS = 1;
   RESP_FAIL = 2;
 }
+
 message Register { repeated uint32 can_ids = 1; }
+
 message Response { RespStatus status = 1; string status_msg = 2; }
+
+// can_frame is a 16-byte frame, the same layout CanDumpStream delivers and
+// CanDecoder reads: bytes 0..3 CAN id (big-endian), byte 4 DLC, bytes 5..7
+// zero padding, bytes 8..15 the 8 data bytes.
 message CANPacket { bytes can_frame = 1; }
+
 service WifiCanRpc {
   rpc Init(Register) returns (Response);
   rpc ReadCanStream(google.protobuf.Empty) returns (stream CANPacket);
+  // The app's only CAN write: the fixed 0x6D1 vehicle-wake frame.
+  rpc WriteCanFrame(CANPacket) returns (Response);
   rpc CanDumpStream(google.protobuf.Empty) returns (stream CANPacket);
 }

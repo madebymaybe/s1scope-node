@@ -6,6 +6,9 @@ requests are authenticated, passed through the safety interlocks and rate
 limiting (unchanged from Phase 1), and — only when everything passes — an
 unlock command is sent to the stock vehicle-parser (VDP) commander service
 over binder (see [Phase 2 — binder actuation](#phase-2--binder-actuation)).
+When the vehicle CAN bus is asleep, one fixed CAN wake frame is sent first
+(see [Phase 2b — vehicle wake](#phase-2b--vehicle-wake)); it is the only
+CAN frame this app writes.
 The Phase-1 log-only actuator (`LogOnlyUnlockActuator`) has been removed;
 there is no log-only mode any more. This document describes the wire
 protocol, the scooter-side state machines, the security model, and the
@@ -143,7 +146,7 @@ in the status characteristic (read + notify on change):
 | 4 | Rate limited or locked out (`RATE_LIMITED`, `LOCKED_OUT`) |
 | 5 | Actuator `NOT_IMPLEMENTED`. Retained for compatibility only — the Phase-2 binder actuator never returns it, so the default build does not emit 5 |
 | 6 | Malformed payload (not exactly `0x01 ‖ 32-byte proof`) |
-| 7 | Vehicle command failed — actuator `FAILED`: bind timeout/failure, commander lookup (tx2) failure, or command transaction (tx5) failure/exception. The specific reason (exception type/message only) is recorded in the controller's `lastError` status |
+| 7 | Vehicle command failed — actuator `FAILED`: bind timeout/failure, commander lookup (tx2) failure, or command transaction (tx5) failure/exception. The specific reason (exception type/message only) is recorded in the controller's `lastError` status. The Phase-2b wake step never produces this code: a rejected or failed wake is logged and the unlock command is still dispatched |
 
 Phase 2 therefore emits exactly codes **0, 1, 2, 3, 4, 6 and 7** in the
 default configuration (5 only if a non-binder actuator were ever plugged
@@ -279,9 +282,10 @@ checks 5–8 run against, with the toggle/secret/lockout/rate-limit checks
 
 Rationale: stale CAN (`vehicle_asleep`) is the *normal parked state* —
 the exact locked-and-parked state unlock exists for — not evidence of
-motion. CAN asleep implies the vehicle is off/parked; the binder unlock
-command (tx5) itself wakes the vehicle, after which fresh telemetry
-resumes; and a genuinely moving vehicle is awake and produces fresh
+motion. CAN asleep implies the vehicle is off/parked; the request wakes
+the vehicle first (Phase-2b wake frame) and then sends the binder unlock
+command (tx5), and fresh telemetry resumes once the vehicle wakes; and a
+genuinely moving vehicle is awake and produces fresh
 non-zero speed, which check 7 denies. The former hard `STALE_CAN`
 denial made unlock unreachable in that normal state (observed on
 device: phone tokens validating continuously while the parked, locked,
@@ -401,10 +405,12 @@ allowed the request.
 ## Phase 2 — binder actuation
 
 `BinderUnlockActuator` (default-constructed by `BleUnlockController`)
-replaces the removed log-only actuator. It actuates **binder-only**
-through the stock commander service — no CAN frames are written by this
-app, no `wifican.proto` change was made, and the earlier CAN-actuation
-TODOs (`0x690` semantics, `WriteCanFrame`) are superseded by this path.
+replaces the removed log-only actuator. It actuates through the stock
+commander service over binder. It writes to CAN only in the Phase-2b wake
+step below, and only when a wake source is configured and CAN is stale:
+one fixed frame (`0x6D1`), never the unlock command itself. The earlier
+CAN-actuation TODOs (`0x690` semantics, sending the unlock over CAN) are
+superseded by this path.
 
 **Binder path (verified on device beforehand):**
 
@@ -439,12 +445,13 @@ lock-state provider — the same `StateStore.locked` snapshot the
 controller uses for interlocks, i. e. the `0x144` frame's
 `Vehicle_state_BCM_ULock` (3.0 = locked → `true`, 1.0 = unlocked → `false`)
 — immediately, then every **250 ms** up to the confirmation deadline
-selected at dispatch from the injected `canFreshProvider`
+selected from the injected `canFreshProvider`
 (`StateStore.telemetryFresh()`, wired by `BleUnlockController` to
-`vehicleSnapshot().canFresh`): **8 s** if CAN was fresh at dispatch, or
-**20 s** if it was stale — the normal parked/asleep state, where the
-command must first wake the vehicle and then execute before a fresh
-`0x144` transition can appear. The actuator computes the deadline
+`vehicleSnapshot().canFresh`), sampled once per request before any binder
+work: **8 s** if CAN was fresh at dispatch, or **20 s** if it was stale —
+the normal parked/asleep state, where the vehicle must first be woken
+(Phase 2b) and then execute the command before a fresh `0x144`
+transition can appear. The actuator computes the deadline
 (`UnlockConfirmationPoll.timeoutMsFor(canFresh)`) and passes it as
 `timeoutMs` into the pure `awaitUnlockConfirmation` helper:
 
@@ -467,7 +474,9 @@ removed.
 
 **Threading.** `requestUnlock` blocks for up to ~15 s (bind) + ~8 s
 (confirmation; ~20 s when CAN was stale at dispatch and the vehicle must
-wake first). It is called from the controller's dedicated handler
+wake first), plus — with stale CAN and a wake source — the Phase-2b wake
+step before the bind (at most 2 requests 150 ms apart, each limited to a
+3 s deadline). It is called from the controller's dedicated handler
 thread, where that blocking is acceptable; it must not be called on the
 Android main thread (the actuator refuses with `FAILED` if it detects the
 main thread). The actuator serializes requests internally.
@@ -481,6 +490,108 @@ see [Interlock gate](#interlock-gate-unlockgate)). The actuator performs no
 interlock checks of its own. Also re-review before any wider rollout:
 proximity relay risk (above), and whether BLE link encryption/pairing
 should be required for the connection path.
+
+## Phase 2b — vehicle wake
+
+**Why.** The stock unlock command is ignored while the vehicle CAN bus is
+asleep. Observed on device: `0x6A1 = 1` (unlock) was sent while the
+vehicle was parked and asleep, no ACK followed and the vehicle stayed
+locked. Phase 2 alone therefore dispatches tx5 into a sleeping vehicle
+and, at best, reports `DISPATCHED_UNCONFIRMED` after the 20 s stale
+window.
+
+**What.** When CAN telemetry is stale at dispatch
+(`StateStore.telemetryFresh() == false`, the normal parked/asleep state),
+the actuator first asks the vehicle to wake by writing **one fixed CAN
+frame** through the scooter's local `wifican` gRPC service
+(`127.0.0.1:50005`):
+
+| Field | Value |
+|---|---|
+| CAN id | `0x6D1` (`VCU_Features` in the bundled CAN database) |
+| DLC | 8 |
+| Signal | `ALL_WAKEUP` = 1 (start bit 6, 4 bits, intel) |
+| Data bytes | `40 00 00 00 00 00 00 00` |
+| RPC | `wifican.WifiCanRpc/WriteCanFrame` (`CANPacket.can_frame`), 3 s deadline |
+
+`CANPacket.can_frame` uses the 16-byte layout that `CanDumpStream` also
+delivers, which `CanDecoder` reads and which Axiom's
+`CanCommand.buildCanFrameBytes` sends: bytes 0..3 CAN id big-endian, byte
+4 DLC, bytes 5..7 zero padding, bytes 8..15 data.
+
+```
+00 00 06 D1 08 00 00 00 40 00 00 00 00 00 00 00
+```
+
+The frame is built only by `CanWakeFrame.encode()` (it takes no
+parameters, so it cannot encode anything else) and sent only by
+`GrpcCanWake`, which reuses the telemetry CAN loop's channel: no second
+connection is opened, and if the loop is between reconnects (no channel)
+the wake is skipped. **This is the only CAN write in the app.**
+`WriteCanFrame` was added to `wifican.proto` for it alone; `WriteCanStream`
+and `ExecuteADBCommand` remain omitted.
+
+**Ordering** (`BinderUnlockActuator.requestUnlock`, on the BLE unlock
+handler thread):
+
+1. Sample CAN freshness once.
+2. If it is stale and a wake source is configured, send the wake frame —
+   up to **2** times, **150 ms** apart, stopping at the first
+   `RESP_SUCCESS`.
+3. Bind the vehicle-parser service and look up the commander binder
+   (tx2), exactly as in Phase 2.
+4. Send the unlock command (tx5, ordinal 1) — **regardless of the wake
+   outcome**.
+5. Confirm as in Phase 2 (8 s window if CAN was fresh, 20 s if it was
+   stale).
+
+With fresh CAN no wake frame is sent. Every wake failure — no channel,
+RPC error, deadline, `RESP_FAIL`, service stopping — is contained: it is
+logged under the `CanWake` tag, counted as "not accepted", and never maps
+to result code 7. A rejected wake therefore leaves the behaviour exactly
+as in Phase 2.
+
+The **lock** ordinal is never sent, and no CAN frame other than the wake
+frame is ever written.
+
+`RESP_SUCCESS` means the local `wifican` service accepted the write. It is
+**not** proof that the frame reached the vehicle or that the vehicle woke.
+
+**Logging.** Tag `CanWake`: `wake frame result: canId=0x6d1
+status=RESP_SUCCESS accepted=true`. Tag `BinderUnlock`:
+`vehicle wake step: attempts=1 accepted=true canFreshAtDispatch=false
+canFreshAfterWake=…` (sampled immediately after the request, so `false`
+does not prove the bus stayed asleep), then
+`awaiting unlock confirmation: … canFreshAfterDispatch=…`.
+
+**Lifecycle.** `GrpcCanWake` is owned by `TelemetryService` and its calls
+run in the service scope. `onDestroy` stops it — further requests are
+refused and a call in flight is cancelled — before the CAN loop's channel
+is shut down.
+
+**Residual risk: unverified on this vehicle variant.** Until the on-device
+test below passes, the following are not known for this head unit:
+
+- **Whether the wake reaches the bus.** Earlier research notes on this
+  head-unit family (`ola-s1-pro-gen1`, `research/unlock-mechanism.md` and
+  `research/can-command-reference.md`) are inconsistent on gRPC-originated
+  writes: they record `WriteCanFrame` returning success without the frame
+  being bridged to the physical CAN bus, and head-unit commands being
+  dropped while the vehicle is in standby. They also record that they
+  found no head-unit CAN write that woke a standby vehicle. Axiom sends
+  its own commands with `WriteCanStream`, not the unary `WriteCanFrame`
+  used here.
+- **Whether the vehicle acts on the frame.** The database defines
+  `ALL_WAKEUP` in `VCU_Features` but not its direction or meaning; the
+  frame name suggests the VCU itself transmits it, and an injected copy may
+  simply be ignored.
+- **How long a wake takes**, if it works at all.
+
+The frame is sent only when no vehicle frame has arrived for the 15 s
+freshness timeout, i. e. while the bus is asleep, so it should not collide
+with the vehicle's own traffic. If the wake has no effect, the result is
+the Phase-2 behaviour: the command is dispatched and, with no `0x144`
+transition, reported as code 1 with `DISPATCHED_UNCONFIRMED`.
 
 ## Pending on-device checks
 
@@ -504,6 +615,17 @@ stationary, locked, in sight**, toggles enabled, secret provisioned):
 
 Other pending checks on the real head unit:
 
+- [ ] **Phase-2b wake** (vehicle parked, stationary, locked and asleep —
+      CAN stale for well over 15 s; read-only `CanCapture` running): make
+      **one** authenticated unlock request and check, in order:
+      1. `CanWake: wake frame result: … status=… accepted=…`. A status
+         other than `RESP_SUCCESS` means the `wifican` service rejected or
+         does not implement the write; stop here, nothing reached the bus.
+      2. Vehicle frames resume (telemetry status back to `active`;
+         `canFreshAfterDispatch=true` in the `BinderUnlock` log). If they
+         do not, the frame was accepted but the bus stayed asleep: the
+         wake is ineffective on this variant.
+      3. The vehicle unlocks and the request ends `CONFIRMED`.
 - [ ] Bluetooth adapter present/enabled; capabilities probe values
       (advertiser support, multiple advertisements, LE 2M/coded/extended).
 - [ ] GATT server opens and the service advertises; a phone can connect,

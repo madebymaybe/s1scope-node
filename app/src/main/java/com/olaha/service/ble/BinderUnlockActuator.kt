@@ -9,6 +9,9 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.Parcel
 import android.util.Log
+import com.olaha.service.CanWake
+import com.olaha.service.UnlockWakePolicy
+import com.olaha.service.wakeVehicleBeforeUnlock
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -39,8 +42,9 @@ import java.util.concurrent.atomic.AtomicReference
  * failure is [UnlockActuatorResult.FAILED] and recorded in [lastError]
  * (exception type/message only, never parcel contents).
  *
- * The confirmation window is selected at dispatch from
- * [canFreshProvider] (`StateStore.telemetryFresh()`): 8 s
+ * The confirmation window is selected from [canFreshProvider]
+ * (`StateStore.telemetryFresh()`), sampled once per request before any
+ * binder work: 8 s
  * ([UnlockConfirmationPoll.TIMEOUT_MS]) when CAN was fresh, 20 s
  * ([UnlockConfirmationPoll.TIMEOUT_STALE_CAN_MS]) when it was stale —
  * the normal parked/asleep state — because the command must first wake
@@ -50,7 +54,10 @@ import java.util.concurrent.atomic.AtomicReference
  * into the pure [awaitUnlockConfirmation] helper; the immediate check
  * and 250 ms polling are unchanged.
  *
- * Threading: [requestUnlock] BLOCKS the calling thread — first on a bind
+ * Threading: [requestUnlock] BLOCKS the calling thread — first, with stale
+ * CAN and a [canWake], on the wake step (up to
+ * [UnlockWakePolicy.MAX_ATTEMPTS] requests, 150 ms apart, each bounded by
+ * the wake source's deadline), then on a bind
  * latch (up to [CONNECT_TIMEOUT_MS], allowing for a cold vehicle-parser
  * service), then for up to the confirmation window above (8 s fresh /
  * 20 s stale) polling
@@ -63,20 +70,36 @@ import java.util.concurrent.atomic.AtomicReference
  *
  * Only the unlock ordinal is ever sent by [requestUnlock]; the lock
  * ordinal is recorded ([COMMAND_ORDINAL_LOCK]) for documentation/future
- * use and is never written here. No CAN frames are written by this class —
- * actuation is binder-only, through the stock commander service.
+ * use and is never written here.
+ *
+ * Phase 2b — vehicle wake. The stock unlock command is ignored while the
+ * vehicle CAN bus is asleep, so when [canFreshProvider] is false at
+ * dispatch and a [canWake] is configured, [wakeVehicleBeforeUnlock] sends
+ * the fixed `0x6D1` wake frame (the app's only CAN write; see
+ * `CanWakeFrame`) before the vehicle service is bound (tx2) and the
+ * command is sent (tx5). The command is dispatched whether or not the wake
+ * was accepted; the wake outcome is logged only. Without a [canWake] this
+ * class writes nothing to CAN and is binder-only, through the stock
+ * commander service.
  */
 class BinderUnlockActuator(
     context: Context,
     private val lockedProvider: () -> Boolean?,
     /**
      * Whether CAN telemetry is fresh (`StateStore.telemetryFresh()`),
-     * sampled at dispatch to select the confirmation window: fresh →
-     * 8 s, stale → 20 s (vehicle wake + execute). Defaults to fresh
-     * (`{ true }`) for callers/tests that do not supply live telemetry.
+     * sampled once per request to select the wake step (stale only) and
+     * the confirmation window: fresh → 8 s, stale → 20 s (vehicle wake +
+     * execute). Defaults to fresh (`{ true }`) for callers/tests that do
+     * not supply live telemetry.
      */
     private val canFreshProvider: () -> Boolean = { true },
-    private val mainHandler: Handler = Handler(Looper.getMainLooper())
+    private val mainHandler: Handler = Handler(Looper.getMainLooper()),
+    /**
+     * Phase 2b vehicle wake source, used when CAN is stale at dispatch.
+     * Null (the default) sends no CAN frame: the actuator is then
+     * binder-only.
+     */
+    private val canWake: CanWake? = null
 ) : VehicleUnlockActuator {
 
     private val appContext: Context = context.applicationContext
@@ -123,6 +146,12 @@ class BinderUnlockActuator(
         }
         val result = try {
             synchronized(requestLock) {
+                // CAN freshness is sampled once per request, before any
+                // binder work. Stale CAN (parked/asleep vehicle) runs the
+                // Phase-2b wake step first; the same sample selects the
+                // confirmation deadline below (8 s fresh, 20 s stale).
+                val canFreshAtDispatch = canFreshProvider()
+                wakeBeforeUnlock(canFreshAtDispatch)
                 val commander = ensureConnected()
                 if (commander == null) {
                     UnlockActuatorResult.FAILED
@@ -133,16 +162,13 @@ class BinderUnlockActuator(
                     // lock state outside all binder locks.
                     lastErrorValue = null
                     try {
-                        // Select the confirmation deadline from CAN
-                        // freshness at dispatch: 8 s fresh, 20 s stale
-                        // (parked/asleep vehicle must wake + execute first).
-                        val canFreshAtDispatch = canFreshProvider()
                         val confirmationTimeoutMs =
                             UnlockConfirmationPoll.timeoutMsFor(canFreshAtDispatch)
                         Log.i(
                             TAG,
                             "awaiting unlock confirmation: canFreshAtDispatch=" +
-                                "$canFreshAtDispatch timeoutMs=$confirmationTimeoutMs"
+                                "$canFreshAtDispatch timeoutMs=$confirmationTimeoutMs " +
+                                "canFreshAfterDispatch=${canFreshProvider()}"
                         )
                         awaitUnlockConfirmation(
                             lockedProvider,
@@ -182,6 +208,45 @@ class BinderUnlockActuator(
             "BLE unlock actuator result: source=$source result=$result atMs=$nowMs"
         )
         return result
+    }
+
+    /**
+     * Phase 2b: with stale CAN at dispatch, sends the fixed `0x6D1` wake
+     * frame through [canWake] before the vehicle service is bound (up to
+     * [UnlockWakePolicy.MAX_ATTEMPTS] requests, [UnlockWakePolicy.RETRY_DELAY_MS]
+     * apart). Nothing is sent when CAN is fresh or no wake source is
+     * configured. The outcome is logged only; the unlock command follows
+     * either way.
+     */
+    private fun wakeBeforeUnlock(canFreshAtDispatch: Boolean) {
+        val outcome = wakeVehicleBeforeUnlock(canWake, canFreshAtDispatch)
+        if (!outcome.attempted) {
+            Log.i(
+                TAG,
+                "vehicle wake step skipped: canFreshAtDispatch=$canFreshAtDispatch " +
+                    "wakeSourceConfigured=${canWake != null}"
+            )
+            return
+        }
+        // Informational for the on-device test: sampled immediately after
+        // the wake request, so false does not prove the bus stayed asleep
+        // (frames may not have arrived yet).
+        val canFreshAfterWake = try {
+            canFreshProvider()
+        } catch (error: Exception) {
+            Log.w(
+                TAG,
+                "CAN freshness check after wake failed type=${error.javaClass.name} " +
+                    "message=${error.message}"
+            )
+            null
+        }
+        Log.i(
+            TAG,
+            "vehicle wake step: attempts=${outcome.attempts} " +
+                "accepted=${outcome.accepted} canFreshAtDispatch=$canFreshAtDispatch " +
+                "canFreshAfterWake=$canFreshAfterWake"
+        )
     }
 
     /**
