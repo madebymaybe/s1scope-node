@@ -9,8 +9,8 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.Parcel
 import android.util.Log
-import com.olaha.service.CanWake
 import com.olaha.service.UnlockWakePolicy
+import com.olaha.service.VehicleWake
 import com.olaha.service.wakeVehicleBeforeUnlock
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -55,9 +55,9 @@ import java.util.concurrent.atomic.AtomicReference
  * and 250 ms polling are unchanged.
  *
  * Threading: [requestUnlock] BLOCKS the calling thread — first, with stale
- * CAN and a [canWake], on the wake step (up to
- * [UnlockWakePolicy.MAX_ATTEMPTS] requests, 150 ms apart, each bounded by
- * the wake source's deadline), then on a bind
+ * CAN and a [vehicleWake], on the wake step (up to
+ * [UnlockWakePolicy.MAX_ATTEMPTS] requests, 150 ms apart, each holding
+ * `keyon` for the stock 200 ms), then on a bind
  * latch (up to [CONNECT_TIMEOUT_MS], allowing for a cold vehicle-parser
  * service), then for up to the confirmation window above (8 s fresh /
  * 20 s stale) polling
@@ -73,14 +73,14 @@ import java.util.concurrent.atomic.AtomicReference
  * use and is never written here.
  *
  * Phase 2b — vehicle wake. The stock unlock command is ignored while the
- * vehicle CAN bus is asleep, so when [canFreshProvider] is false at
- * dispatch and a [canWake] is configured, [wakeVehicleBeforeUnlock] sends
- * the fixed `0x6D1` wake frame (the app's only CAN write; see
- * `CanWakeFrame`) before the vehicle service is bound (tx2) and the
- * command is sent (tx5). The command is dispatched whether or not the wake
- * was accepted; the wake outcome is logged only. Without a [canWake] this
- * class writes nothing to CAN and is binder-only, through the stock
- * commander service.
+ * vehicle is asleep, so when [canFreshProvider] is false at dispatch and a
+ * [vehicleWake] is configured, [wakeVehicleBeforeUnlock] runs the stock SOM
+ * wake sequence (`keyon` → 200 ms → `standby` on the `som-status` node; see
+ * `SomWake`) before the vehicle service is bound (tx2) and the command is
+ * sent (tx5). The command is dispatched whether or not the wake was
+ * accepted; the wake outcome is logged only. Without a [vehicleWake] this
+ * class is binder-only, through the stock commander service, and writes
+ * nothing.
  */
 class BinderUnlockActuator(
     context: Context,
@@ -96,10 +96,9 @@ class BinderUnlockActuator(
     private val mainHandler: Handler = Handler(Looper.getMainLooper()),
     /**
      * Phase 2b vehicle wake source, used when CAN is stale at dispatch.
-     * Null (the default) sends no CAN frame: the actuator is then
-     * binder-only.
+     * Null (the default) sends no wake: the actuator is then binder-only.
      */
-    private val canWake: CanWake? = null
+    private val vehicleWake: VehicleWake? = null
 ) : VehicleUnlockActuator {
 
     private val appContext: Context = context.applicationContext
@@ -211,20 +210,20 @@ class BinderUnlockActuator(
     }
 
     /**
-     * Phase 2b: with stale CAN at dispatch, sends the fixed `0x6D1` wake
-     * frame through [canWake] before the vehicle service is bound (up to
+     * Phase 2b: with stale CAN at dispatch, runs the SOM wake sequence
+     * through [vehicleWake] before the vehicle service is bound (up to
      * [UnlockWakePolicy.MAX_ATTEMPTS] requests, [UnlockWakePolicy.RETRY_DELAY_MS]
      * apart). Nothing is sent when CAN is fresh or no wake source is
      * configured. The outcome is logged only; the unlock command follows
      * either way.
      */
     private fun wakeBeforeUnlock(canFreshAtDispatch: Boolean) {
-        val outcome = wakeVehicleBeforeUnlock(canWake, canFreshAtDispatch)
+        val outcome = wakeVehicleBeforeUnlock(vehicleWake, canFreshAtDispatch)
         if (!outcome.attempted) {
             Log.i(
                 TAG,
                 "vehicle wake step skipped: canFreshAtDispatch=$canFreshAtDispatch " +
-                    "wakeSourceConfigured=${canWake != null}"
+                    "wakeSourceConfigured=${vehicleWake != null}"
             )
             return
         }

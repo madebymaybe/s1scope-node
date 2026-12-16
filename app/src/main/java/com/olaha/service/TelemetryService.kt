@@ -61,13 +61,14 @@ class TelemetryService : Service() {
     private lateinit var decoder: CanDecoder
     private var api: ApiServer? = null
     private var nsd: NsdAdvertiser? = null
-    /** The wifican channel of the CAN loop; also read by [canWake] from the BLE thread. */
+    /** The wifican channel of the CAN loop. */
     @Volatile private var channel: ManagedChannel? = null
     /**
      * Phase 2b vehicle wake before a BLE unlock on a stale (asleep) CAN
-     * bus. Reuses the CAN loop's channel; see `CanWake`.
+     * bus: the stock SOM wake sequence on the `som-status` node; see
+     * `SomWake`.
      */
-    private val canWake = GrpcCanWake(channelProvider = { channel }, scope = scope)
+    private val vehicleWake = SomWake()
     private var locationSampler: LocationSampler? = null
     private lateinit var pairingCodes: PairingCodeManager
     private val companionLock = Any()
@@ -460,7 +461,7 @@ class TelemetryService : Service() {
                 context = this,
                 lockedProvider = { vehicleSnapshot().locked },
                 canFreshProvider = { vehicleSnapshot().canFresh },
-                canWake = canWake
+                vehicleWake = vehicleWake
             )
         )
     }
@@ -892,9 +893,8 @@ class TelemetryService : Service() {
         synchronized(companionLock) { companionShutdown = true }
         bleShutdown = true
         stopBleUnlock()
-        // Refuse further vehicle-wake requests; the CAN loop's channel is
-        // shut down and the scope cancelled below.
-        canWake.stop()
+        // Refuse further vehicle-wake requests.
+        vehicleWake.stop()
         // TEMPORARY DEBUG: flush/close any in-progress CAN capture.
         canCapture?.stop()
         stopCompanionJobs()
