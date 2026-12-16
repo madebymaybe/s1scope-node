@@ -174,6 +174,23 @@ class BleUnlockController(
     @Volatile private var lastResultCode: Int = RESULT_IDLE
     @Volatile private var lastProximityCounterValue: Long = 0L
 
+    /** Last authenticated proximity sample, for departure lock. */
+    @Volatile private var lastProximitySampleMs = 0L
+
+    /** After a lock: no proximity unlock until the phone has been away once. */
+    @Volatile private var proximitySuppressed = false
+
+    /** One departure-lock attempt per absence. */
+    @Volatile private var departureLockAttempted = false
+
+    /** Periodic departure check, running only while proximity scanning. */
+    private val proximityDepartureCheck = object : Runnable {
+        override fun run() {
+            checkProximityDeparture()
+            if (scanning) handler.postDelayed(this, ProximityDeparturePolicy.CHECK_INTERVAL_MS)
+        }
+    }
+
     @Volatile private var gattServer: BluetoothGattServer? = null
     @Volatile private var statusCharacteristic: BluetoothGattCharacteristic? = null
     private var proximityGate = ProximityGate()
@@ -235,6 +252,11 @@ class BleUnlockController(
             }
             if (config.proximityUnlockEnabled) {
                 startScanningInternal()
+                handler.removeCallbacks(proximityDepartureCheck)
+                handler.postDelayed(
+                    proximityDepartureCheck,
+                    ProximityDeparturePolicy.CHECK_INTERVAL_MS
+                )
             }
             Log.i(
                 TAG,
@@ -713,6 +735,12 @@ class BleUnlockController(
                 }
             )
         }
+        if (actuatorResult != UnlockActuatorResult.FAILED) {
+            // The lock was dispatched: do not let the warm proximity dwell
+            // unlock it again until the phone has been away once.
+            proximitySuppressed = true
+            proximityGate.reset()
+        }
         Log.i(TAG, "BLE lock actuator result: source=$source result=$actuatorResult")
         val code = resultCodeForActuator(actuatorResult)
         lastResultCode = code
@@ -725,6 +753,34 @@ class BleUnlockController(
             resultCode = code
         )
         return code
+    }
+
+    /**
+     * Runs on the handler while scanning: after the authenticated phone has
+     * been away for [ProximityDeparturePolicy.AWAY_TIMEOUT_MS], clears the
+     * post-lock suppression and locks the vehicle once (state permitting).
+     */
+    private fun checkProximityDeparture() {
+        val last = lastProximitySampleMs
+        val nowMs = clockMs()
+        if (ProximityDeparturePolicy.isAway(last, nowMs)) {
+            proximitySuppressed = false
+        }
+        if (!currentConfig.proximityUnlockEnabled) return
+        val locked = vehicleSnapshot().locked
+        if (!ProximityDeparturePolicy.shouldLock(
+                enabled = true,
+                lastSampleMs = last,
+                nowMs = nowMs,
+                alreadyAttempted = departureLockAttempted,
+                locked = locked
+            )
+        ) {
+            return
+        }
+        departureLockAttempted = true
+        Log.i(TAG, "proximity departure: phone away for ${nowMs - last}ms; requesting lock")
+        evaluateAndLock(UnlockSource.PROXIMITY, nowMs, authOk = true)
     }
 
     private fun resultCodeForDeny(reason: UnlockDenyReason?): Int = when (reason) {
@@ -982,6 +1038,12 @@ class BleUnlockController(
                 else -> return // counter < last: anti-replay, ignore entirely
             }
             gate.recordAuthSuccess()
+            lastProximitySampleMs = nowMs
+            departureLockAttempted = false
+            // After a lock, stay locked until the phone has left and come
+            // back: the dwell evidence from a phone still standing next to
+            // the scooter must not immediately undo the lock.
+            if (proximitySuppressed) return
 
             if (proximityGate.feed(validToken = true, rssi = result.rssi, nowMs = nowMs)) {
                 val code = evaluateAndActuate(
