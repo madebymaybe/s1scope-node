@@ -815,7 +815,11 @@ class BleUnlockController(
                 .setServiceUuid(ParcelUuid(PROXIMITY_SERVICE_UUID))
                 .build()
             val settings = ScanSettings.Builder()
-                .setScanMode(ScanSettings.SCAN_MODE_LOW_POWER)
+                // Continuous scanning: the phone advertises about once per
+                // second, and the low-power duty cycle dropped ~90% of them,
+                // leaving the dwell gate with a handful of noisy samples.
+                // The scooter supplies power, so the radio cost is fine.
+                .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
                 .build()
             scanner.startScan(listOf(filter), settings, callback)
             scanning = true

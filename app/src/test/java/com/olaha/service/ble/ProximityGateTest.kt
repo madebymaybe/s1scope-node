@@ -9,26 +9,31 @@ class ProximityGateTest {
 
     private fun strong() = ProximityGate.DEFAULT_THRESHOLD_DBM + 10
 
+    /** Feeds [count] valid-token samples of [rssi], one second apart, from [startMs]. */
+    private fun feedAll(
+        gate: ProximityGate,
+        rssi: Int,
+        startMs: Long,
+        count: Int
+    ): List<Boolean> = (0 until count).map { gate.feed(true, rssi, startMs + it * 1_000L) }
+
     @Test
     fun triggersOnceAfterThreeQualifyingSamples() {
         val gate = ProximityGate()
-        assertFalse(gate.feed(true, strong(), 0L))
-        assertFalse(gate.feed(true, strong(), 1_000L))
-        assertTrue(gate.feed(true, strong(), 2_000L))
+        // The first two samples only warm up the RSSI median.
+        assertEquals(listOf(false, false, false, false, true), feedAll(gate, strong(), 0L, 5))
+        assertEquals(0, gate.pendingCount(4_000L))
     }
 
     @Test
     fun rssIsAtThresholdCountsButBelowThresholdDoesNot() {
-        val gate = ProximityGate(thresholdDbm = -70)
-        // Below threshold: never counts, however often repeated.
-        assertFalse(gate.feed(true, -71, 0L))
-        assertFalse(gate.feed(true, -71, 1_000L))
-        assertFalse(gate.feed(true, -71, 2_000L))
-        assertEquals(0, gate.pendingCount(2_000L))
-        // Exactly at the threshold counts (>=).
-        assertFalse(gate.feed(true, -70, 3_000L))
-        assertFalse(gate.feed(true, -70, 4_000L))
-        assertTrue(gate.feed(true, -70, 5_000L))
+        val below = ProximityGate(thresholdDbm = -70)
+        assertTrue(feedAll(below, -71, 0L, 8).none { it })
+        assertEquals(0, below.pendingCount(7_000L))
+
+        // Exactly at the threshold counts (>=). The fifth sample triggers.
+        val at = ProximityGate(thresholdDbm = -70)
+        assertEquals(listOf(false, false, false, false, true), feedAll(at, -70, 0L, 5))
     }
 
     @Test
@@ -39,21 +44,44 @@ class ProximityGateTest {
         assertFalse(gate.feed(false, strong(), 1_000L))
         assertEquals(0, gate.pendingCount(1_000L))
 
+        // Warm up, then an invalid sample between valid ones.
         assertFalse(gate.feed(true, strong(), 2_000L))
-        // An invalid sample in between neither counts nor resets the count.
-        assertFalse(gate.feed(false, strong(), 3_000L))
-        assertEquals(1, gate.pendingCount(3_000L))
-        assertFalse(gate.feed(true, strong(), 4_000L))
-        assertTrue(gate.feed(true, strong(), 5_000L))
+        assertFalse(gate.feed(true, strong(), 3_000L))
+        assertFalse(gate.feed(true, strong(), 4_000L)) // median ready: pending 1
+        assertEquals(1, gate.pendingCount(4_000L))
+        assertFalse(gate.feed(false, strong(), 4_500L))
+        assertEquals(1, gate.pendingCount(4_500L))
+        assertFalse(gate.feed(true, strong(), 5_000L)) // pending 2
+        assertTrue(gate.feed(true, strong(), 6_000L)) // pending 3: trigger
     }
 
     @Test
     fun validButWeakSamplesDoNotCount() {
         val gate = ProximityGate()
+        assertTrue(feedAll(gate, -85, 0L, 8).none { it })
+        assertEquals(0, gate.pendingCount(7_000L))
+    }
+
+    @Test
+    fun oneStrongSpikeAmongWeakSamplesDoesNotQualify() {
+        val gate = ProximityGate(thresholdDbm = -70)
         assertFalse(gate.feed(true, -85, 0L))
         assertFalse(gate.feed(true, -85, 1_000L))
-        assertFalse(gate.feed(true, -85, 2_000L))
-        assertEquals(0, gate.pendingCount(2_000L))
+        // Buffer is [-85, -85, -50]: median -85, so the spike is rejected.
+        assertFalse(gate.feed(true, -50, 2_000L))
+        assertFalse(gate.feed(true, -85, 3_000L))
+        assertEquals(0, gate.pendingCount(3_000L))
+    }
+
+    @Test
+    fun oneWeakOutlierAmongStrongSamplesStillQualifies() {
+        val gate = ProximityGate(thresholdDbm = -70)
+        assertFalse(gate.feed(true, -60, 0L))
+        assertFalse(gate.feed(true, -60, 1_000L))
+        assertFalse(gate.feed(true, -60, 2_000L)) // pending 1
+        // Buffer is [-60, -60, -60, -95]: median -60, the dip is ignored.
+        assertFalse(gate.feed(true, -95, 3_000L)) // pending 2
+        assertTrue(gate.feed(true, -60, 4_000L)) // pending 3: trigger
     }
 
     @Test
@@ -61,11 +89,15 @@ class ProximityGateTest {
         val gate = ProximityGate()
         assertFalse(gate.feed(true, strong(), 0L))
         assertFalse(gate.feed(true, strong(), 1_000L))
-        // 61 s after the first sample: it has expired out of the window, so
-        // this is only the second in-window sample, not the third.
-        assertFalse(gate.feed(true, strong(), 61_000L))
+        // 61 s after the last sample: evidence and RSSI history are cleared,
+        // so this starts over (two samples of warm-up, then fresh dwell).
         assertFalse(gate.feed(true, strong(), 62_000L))
-        assertTrue(gate.feed(true, strong(), 63_000L))
+        assertEquals(0, gate.pendingCount(62_000L))
+        assertFalse(gate.feed(true, strong(), 63_000L))
+        assertFalse(gate.feed(true, strong(), 64_000L)) // pending 1
+        assertEquals(1, gate.pendingCount(64_000L))
+        assertFalse(gate.feed(true, strong(), 65_000L))
+        assertTrue(gate.feed(true, strong(), 66_000L))
     }
 
     @Test
@@ -73,31 +105,29 @@ class ProximityGateTest {
         val gate = ProximityGate()
         assertFalse(gate.feed(true, strong(), 0L))
         assertFalse(gate.feed(true, strong(), 1_000L))
+        assertFalse(gate.feed(true, strong(), 2_000L)) // pending 1
         // >60 s with no valid-token sample: the earlier evidence is dropped.
-        assertFalse(gate.feed(true, strong(), 62_000L))
-        assertEquals(1, gate.pendingCount(62_000L))
         assertFalse(gate.feed(true, strong(), 63_000L))
-        assertTrue(gate.feed(true, strong(), 64_000L))
+        assertEquals(0, gate.pendingCount(63_000L))
+        assertFalse(gate.feed(true, strong(), 64_000L))
+        assertFalse(gate.feed(true, strong(), 65_000L)) // pending 1
+        assertFalse(gate.feed(true, strong(), 66_000L))
+        assertTrue(gate.feed(true, strong(), 67_000L))
     }
 
     @Test
     fun cooldownAfterTriggerIgnoresSamplesThenRequiresFreshDwell() {
         val gate = ProximityGate()
-        assertFalse(gate.feed(true, strong(), 0L))
-        assertFalse(gate.feed(true, strong(), 1_000L))
-        assertTrue(gate.feed(true, strong(), 2_000L))
+        assertTrue(feedAll(gate, strong(), 0L, 5).last()) // trigger at 4 s
 
-        // Triggered exactly once: samples during the 60 s cooldown do not
-        // re-trigger and do not count towards the next dwell.
-        assertFalse(gate.feed(true, strong(), 3_000L))
-        assertFalse(gate.feed(true, strong(), 4_000L))
-        assertFalse(gate.feed(true, strong(), 5_000L))
-        assertEquals(0, gate.pendingCount(5_000L))
+        // During the 60 s cooldown nothing counts and nothing re-triggers.
+        assertTrue(feedAll(gate, strong(), 5_000L, 3).none { it })
+        assertEquals(0, gate.pendingCount(7_000L))
 
-        // Cooldown runs until 62_000; fresh dwell is required afterwards.
-        assertFalse(gate.feed(true, strong(), 62_000L))
-        assertFalse(gate.feed(true, strong(), 63_000L))
-        assertTrue(gate.feed(true, strong(), 64_000L))
+        // Cooldown runs until 64 s; fresh dwell is required afterwards.
+        assertFalse(gate.feed(true, strong(), 64_000L))
+        assertFalse(gate.feed(true, strong(), 65_000L))
+        assertTrue(gate.feed(true, strong(), 66_000L))
     }
 
     @Test

@@ -5,16 +5,25 @@ package com.olaha.service.ble
  * authenticated phone close by, repeatedly, before it even asks
  * [UnlockGate] to consider an unlock.
  *
+ * RSSI is noisy: a single advertisement can read tens of dBm off (multipath,
+ * body blocking, antenna orientation), which both missed a phone right next
+ * to the head unit and unlocked one far away. The gate therefore judges each
+ * sample by the **median of the last [RSSI_MEDIAN_SAMPLES] valid-token RSSI
+ * values** (at least [RSSI_MEDIAN_MIN_SAMPLES] before the median is trusted)
+ * instead of the raw value of one sample.
+ *
  * Semantics of [feed]:
  * - a sample counts towards the trigger only when its token verified
- *   (`validToken == true`) *and* its RSSI is at least [thresholdDbm];
+ *   (`validToken == true`) *and* its smoothed RSSI is at least
+ *   [thresholdDbm];
  * - it triggers (returns true) exactly once, on the sample that reaches
  *   [REQUIRED_SAMPLES] qualifying samples within a sliding [WINDOW_MS]
  *   window, then enters a [COOLDOWN_MS] cooldown during which all samples
  *   are ignored;
  * - qualifying evidence older than [WINDOW_MS] is pruned, and more than
- *   [WINDOW_MS] without any valid-token sample clears the evidence — so a
- *   phone that leaves and returns starts the dwell count over;
+ *   [WINDOW_MS] without any valid-token sample clears the evidence (and the
+ *   RSSI history) — so a phone that leaves and returns starts the dwell
+ *   count over;
  * - invalid-token samples never count and never reset the count. Choice,
  *   documented deliberately: unauthenticated noise or spoofed advertisements
  *   nearby must not be able to erase evidence of the legitimate phone
@@ -31,6 +40,8 @@ class ProximityGate(thresholdDbm: Int = DEFAULT_THRESHOLD_DBM) {
     var thresholdDbm: Int = thresholdDbm.coerceIn(MIN_THRESHOLD_DBM, MAX_THRESHOLD_DBM)
         private set
 
+    /** RSSI of the last valid-token samples, oldest first; at most [RSSI_MEDIAN_SAMPLES]. */
+    private val recentRssi = ArrayDeque<Int>()
     private val qualifyingTimesMs = mutableListOf<Long>()
     private var lastValidTokenMs: Long? = null
     private var cooldownUntilMs: Long? = null
@@ -49,12 +60,17 @@ class ProximityGate(thresholdDbm: Int = DEFAULT_THRESHOLD_DBM) {
         val lastValid = lastValidTokenMs
         if (lastValid != null && nowMs - lastValid > WINDOW_MS) {
             qualifyingTimesMs.clear()
+            recentRssi.clear()
         }
         lastValidTokenMs = nowMs
 
         pruneWindowLocked(nowMs)
 
-        if (rssi < thresholdDbm) return false
+        recentRssi.addLast(rssi)
+        while (recentRssi.size > RSSI_MEDIAN_SAMPLES) recentRssi.removeFirst()
+        if (recentRssi.size < RSSI_MEDIAN_MIN_SAMPLES) return false
+        val median = recentRssi.sorted()[recentRssi.size / 2]
+        if (median < thresholdDbm) return false
 
         qualifyingTimesMs.add(nowMs)
         if (qualifyingTimesMs.size >= REQUIRED_SAMPLES) {
@@ -75,6 +91,7 @@ class ProximityGate(thresholdDbm: Int = DEFAULT_THRESHOLD_DBM) {
     @Synchronized
     fun reset() {
         qualifyingTimesMs.clear()
+        recentRssi.clear()
         lastValidTokenMs = null
         cooldownUntilMs = null
     }
@@ -90,5 +107,11 @@ class ProximityGate(thresholdDbm: Int = DEFAULT_THRESHOLD_DBM) {
         const val REQUIRED_SAMPLES = 3
         const val WINDOW_MS = 60_000L
         const val COOLDOWN_MS = 60_000L
+
+        /** RSSI samples the median filter keeps. */
+        const val RSSI_MEDIAN_SAMPLES = 5
+
+        /** Samples needed before the median is trusted (warm-up). */
+        const val RSSI_MEDIAN_MIN_SAMPLES = 3
     }
 }
