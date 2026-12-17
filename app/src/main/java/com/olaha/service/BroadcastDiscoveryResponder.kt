@@ -37,10 +37,13 @@ class BroadcastDiscoveryResponder(
         if (!running.compareAndSet(false, true)) return
         thread = Thread({
             try {
+                // Local: inside apply, `port` would resolve to the socket's
+                // own (unbound, -1) port property instead of the parameter.
+                val bindPort = port
                 val s = DatagramSocket(null).apply {
                     reuseAddress = true
                     broadcast = true
-                    bind(InetSocketAddress(port))
+                    bind(InetSocketAddress(bindPort))
                 }
                 socket = s
                 val buffer = ByteArray(256)
