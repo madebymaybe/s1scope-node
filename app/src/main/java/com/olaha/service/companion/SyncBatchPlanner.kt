@@ -108,7 +108,13 @@ internal class SyncAckHandler(
     private val state: SyncStateStore,
     private val records: RecordSource,
     private val verifier: AckVerifier,
-    private val allowUnverifiedDeletion: () -> Boolean
+    private val allowUnverifiedDeletion: () -> Boolean,
+    /**
+     * Advance the delivery cursor (never the reclaim watermark, never a
+     * deletion) on an unverified ack. Only the local LAN server enables it:
+     * its peer is the phone itself, with no untrusted relay in between.
+     */
+    private val advanceDeliveryOnUnverifiedAck: Boolean = false
 ) {
     fun handle(ack: PhoneStored, phoneId: ByteArray): AckOutcome {
         // Single-phone fleet for now: anything for another recipient is ignored.
@@ -122,7 +128,14 @@ internal class SyncAckHandler(
             records.ackThrough(ack.throughSequence)
             return AckOutcome(verified = true)
         }
-        if (!allowUnverifiedDeletion()) return AckOutcome(retained = true)
+        if (!allowUnverifiedDeletion()) {
+            if (advanceDeliveryOnUnverifiedAck) {
+                // Delivery bookkeeping only: stops resending a batch the
+                // phone says it stored, without reclaiming any record.
+                state.markDeliveryProgress(ack.throughSequence)
+            }
+            return AckOutcome(retained = true)
+        }
 
         // DEV ONLY: bound the damage an untrusted relay can do by never
         // deleting past what this client actually uploaded.

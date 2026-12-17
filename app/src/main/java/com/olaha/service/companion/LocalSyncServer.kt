@@ -136,9 +136,9 @@ class LocalPhoneRelayService(
 ) : PhoneRelayGrpcKt.PhoneRelayCoroutineImplBase() {
 
     private val planner = SyncBatchPlanner(records, state, randomBytes)
-    private val ackHandler = SyncAckHandler(state, records, ackVerifier) {
+    private val ackHandler = SyncAckHandler(state, records, ackVerifier, {
         config().syncDeleteOnUnverifiedAck
-    }
+    }, advanceDeliveryOnUnverifiedAck = true)
     private val statusRef = AtomicReference(LocalSyncStatus())
 
     /** One delivery loop at a time: a second stream waits instead of racing the

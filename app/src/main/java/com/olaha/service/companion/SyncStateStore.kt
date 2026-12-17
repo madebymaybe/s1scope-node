@@ -117,6 +117,30 @@ class SyncStateStore(
         persistLocked()
     }
 
+    /**
+     * Advances only the *delivery* cursor on an acknowledgement that is
+     * trustworthy enough to stop retransmission but not to reclaim records.
+     *
+     * Used by the local LAN server: its peer is the paired phone itself
+     * (API-key authenticated, no relay in between), but the end-to-end ack
+     * authenticator does not exist yet, so the reclaim watermark must not
+     * move. Raising `uploadedThrough` stops the planner from re-reading the
+     * same range forever, and a covered pending batch is cleared. No
+     * ciphertext is ever deleted here.
+     */
+    fun markDeliveryProgress(throughSequence: Long) = synchronized(lock) {
+        if (throughSequence <= state.uploadedThrough && state.pending == null) {
+            return@synchronized
+        }
+        val covered = state.pending?.takeIf { it.lastSequence <= throughSequence }
+        state = state.copy(
+            uploadedThrough = maxOf(state.uploadedThrough, throughSequence),
+            pending = if (covered != null) null else state.pending
+        )
+        persistLocked()
+        if (covered != null) pendingFile.delete()
+    }
+
     fun clearPending() = synchronized(lock) {
         if (state.pending == null) return@synchronized
         state = state.copy(pending = null)

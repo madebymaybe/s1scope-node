@@ -177,9 +177,10 @@ class CompanionSyncClient(
         latestSequence = { records.newestSequence() },
         wallClock = wallClock
     )
-    private val ackHandler = SyncAckHandler(state, records, ackVerifier) {
-        config().syncDeleteOnUnverifiedAck
-    }
+    private val ackHandler = SyncAckHandler(
+        state, records, ackVerifier,
+        allowUnverifiedDeletion = { config().syncDeleteOnUnverifiedAck }
+    )
 
     @Volatile
     private var job: Job? = null

@@ -222,8 +222,8 @@ class DeliveryPolicyTest {
             val localState = state().apply { markUploaded(3) }
             val relayState = state().apply { markUploaded(3) }
             val verified = AckVerifier { true }
-            val local = SyncAckHandler(localState, QueueRecordSource(it), verified) { false }
-            val relay = SyncAckHandler(relayState, QueueRecordSource(it), verified) { false }
+            val local = SyncAckHandler(localState, QueueRecordSource(it), verified, allowUnverifiedDeletion = { false })
+            val relay = SyncAckHandler(relayState, QueueRecordSource(it), verified, allowUnverifiedDeletion = { false })
             val ack = PhoneStored.newBuilder()
                 .setPhoneId(ByteString.copyFrom(phoneId))
                 .setThroughSequence(3)
@@ -250,8 +250,8 @@ class DeliveryPolicyTest {
             val localState = state().apply { markUploaded(3) }
             val relayState = state().apply { markUploaded(3) }
             val unverifiable = AckVerifier.Unverifiable
-            val local = SyncAckHandler(localState, QueueRecordSource(it), unverifiable) { false }
-            val relay = SyncAckHandler(relayState, QueueRecordSource(it), unverifiable) { false }
+            val local = SyncAckHandler(localState, QueueRecordSource(it), unverifiable, allowUnverifiedDeletion = { false })
+            val relay = SyncAckHandler(relayState, QueueRecordSource(it), unverifiable, allowUnverifiedDeletion = { false })
             val ack = PhoneStored.newBuilder()
                 .setPhoneId(ByteString.copyFrom(phoneId))
                 .setThroughSequence(3)
@@ -266,6 +266,32 @@ class DeliveryPolicyTest {
             assertEquals(3L, it.status().recordCount)
             assertEquals(0L, localState.ackedThrough)
             assertEquals(0L, relayState.ackedThrough)
+        }
+    }
+
+    @Test
+    fun localUnverifiedAckAdvancesDeliveryButReclaimsNothing() = runBlocking {
+        val queue = queue()
+        queue.use {
+            repeat(3) { index -> it.append(RecordKind.SAMPLE, sample(index), 1L, 1L) }
+            val localState = state().apply { markUploaded(1) }
+            val local = SyncAckHandler(
+                localState, QueueRecordSource(it), AckVerifier.Unverifiable, { false },
+                advanceDeliveryOnUnverifiedAck = true
+            )
+            val ack = PhoneStored.newBuilder()
+                .setPhoneId(ByteString.copyFrom(phoneId))
+                .setThroughSequence(3)
+                .build()
+
+            local.handle(ack, phoneId)
+
+            // Delivery stops resending 2..3 but no record is reclaimed:
+            // the reclaim watermark and the queue are untouched.
+            assertEquals(3L, localState.uploadedThrough)
+            assertEquals(0L, localState.ackedThrough)
+            assertEquals(0L, it.status().ackThrough)
+            assertEquals(3L, it.status().recordCount)
         }
     }
 }
