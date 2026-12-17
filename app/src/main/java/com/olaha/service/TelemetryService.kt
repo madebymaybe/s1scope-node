@@ -61,6 +61,7 @@ class TelemetryService : Service() {
     private lateinit var decoder: CanDecoder
     private var api: ApiServer? = null
     private var nsd: NsdAdvertiser? = null
+    private var discoveryResponder: BroadcastDiscoveryResponder? = null
     /** The wifican channel of the CAN loop. */
     @Volatile private var channel: ManagedChannel? = null
     /**
@@ -127,7 +128,13 @@ class TelemetryService : Service() {
             // Read fresh per request so a rotation applies without a restart;
             // the secret value itself is never logged.
             bleSecretHex = { bleConfigStore.load().bleSecretHex },
-            onReady = { nsd = NsdAdvertiser(this).also { it.start() } },
+            onReady = {
+                nsd = NsdAdvertiser(this).also { it.start() }
+                // Broadcast fallback for networks/head units where mDNS
+                // multicast never reaches the scooter (see the class doc).
+                discoveryResponder =
+                    BroadcastDiscoveryResponder(apiPort = 8765).also { it.start() }
+            },
         ).also { it.start() }
         scope.launch { collectCan() }
         startCompanion()
@@ -899,6 +906,8 @@ class TelemetryService : Service() {
         canCapture?.stop()
         stopCompanionJobs()
         nsd?.stop()
+        discoveryResponder?.stop()
+        discoveryResponder = null
         api?.stop()
         channel?.shutdownNow()
         scope.cancel()
