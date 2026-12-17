@@ -6,6 +6,7 @@ import com.olaha.protocol.FieldValue
 import com.olaha.protocol.GapReason
 import com.olaha.protocol.RecordKind
 import com.olaha.protocol.RecordPayload
+import com.olaha.protocol.RelayAuth
 import com.olaha.protocol.SampleField
 import com.olaha.protocol.SampleFieldId
 import com.olaha.protocol.ScooterId
@@ -102,7 +103,8 @@ class CompanionSyncClientTest {
             ByteArray(16) { index -> ((value * 31) + index).toByte() }
         },
         liveStateJson: () -> String = { "{}" },
-        wallClock: () -> Long = System::currentTimeMillis
+        wallClock: () -> Long = System::currentTimeMillis,
+        identity: RelayAuth.KeyPair? = null,
     ) = CompanionSyncClient(
         records = QueueRecordSource(queue),
         state = state,
@@ -115,7 +117,8 @@ class CompanionSyncClientTest {
         ackVerifier = ackVerifier,
         randomBytes = { size -> random().copyOf(size) },
         liveStateJson = liveStateJson,
-        wallClock = wallClock
+        wallClock = wallClock,
+        identity = identity,
     )
 
     private class FakeConnection : RelayConnection {
@@ -215,6 +218,42 @@ class CompanionSyncClientTest {
             assertEquals(SyncPhase.DISABLED, client.status().phase)
         } finally {
             scope.cancel()
+        }
+    }
+
+    @Test
+    fun provisionedHandshakeSendsIdentityProofAndPhoneKey() = runBlocking {
+        val relayKeys = RelayAuth.generateKeyPair()
+        val scooterKeys = RelayAuth.generateKeyPair()
+        val phoneKeys = RelayAuth.generateKeyPair()
+        val cfg = config().copy(
+            relayPublicKeyHex = CompanionEncoding.toHex(relayKeys.publicKey),
+            phoneIdentityPublicKeyHex = CompanionEncoding.toHex(phoneKeys.publicKey),
+        )
+        queue().use { queue ->
+            val connection = FakeConnection()
+            val client = client(queue, state(), cfg, identity = scooterKeys)
+            val job = launch { client.runSession(connection) }
+            try {
+                val hello = connection.nextFrame().hello
+                assertArrayEquals(scooterKeys.publicKey, hello.identityPublicKey.toByteArray())
+                connection.reply(
+                    ScooterCommand.newBuilder().setChallenge(
+                        RelayChallenge.newBuilder()
+                            .setRelayId(ByteString.copyFromUtf8("relay-test"))
+                            .setChallenge(ByteString.copyFrom(ByteArray(32) { 4 }))
+                            .build(),
+                    ).build(),
+                )
+                val authentication = connection.nextFrame().authentication
+                assertEquals(12, authentication.challengeResponseNonce.size())
+                assertEquals(16, authentication.confirmationTag.size())
+                val registration = connection.nextFrame().registerPhone
+                assertArrayEquals(phoneKeys.publicKey, registration.phoneIdentityPublicKey.toByteArray())
+            } finally {
+                connection.endStream()
+                job.cancelAndJoin()
+            }
         }
     }
 

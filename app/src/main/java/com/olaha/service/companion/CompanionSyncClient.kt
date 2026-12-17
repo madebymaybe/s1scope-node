@@ -1,11 +1,13 @@
 package com.olaha.service.companion
 
 import com.google.protobuf.ByteString
+import com.olaha.protocol.RelayAuth
 import com.olaha.protocol.ScooterId
 import com.olaha.sync.v1.EncryptedBatch
 import com.olaha.sync.v1.PhoneStored
 import com.olaha.sync.v1.RegisterPhone
 import com.olaha.sync.v1.RelayAuthentication
+import com.olaha.sync.v1.RelayChallenge
 import com.olaha.sync.v1.RelayStored
 import com.olaha.sync.v1.ScooterCommand
 import com.olaha.sync.v1.ScooterFrame
@@ -160,7 +162,9 @@ class CompanionSyncClient(
     private val liveStateJson: () -> String = {
         throw IllegalStateException("live telemetry state JSON provider is not configured")
     },
-    private val wallClock: () -> Long = System::currentTimeMillis
+    private val wallClock: () -> Long = System::currentTimeMillis,
+    /** Persistent scooter identity; null preserves the legacy dev handshake. */
+    private val identity: RelayAuth.KeyPair? = null,
 ) {
     private val statusRef = AtomicReference(
         SyncStatus(
@@ -287,7 +291,7 @@ class CompanionSyncClient(
         val cfg = config()
         val phoneId = cfg.phoneIdBytes()
             ?: throw IllegalStateException("phone_id is not a 16-byte hex id")
-        val challenge = CompletableDeferred<Unit>()
+        val challenge = CompletableDeferred<RelayChallenge>()
         val registration = CompletableDeferred<Boolean>()
         val liveAuthenticated = CompletableDeferred<Unit>()
         val receipt = AtomicReference<BatchReceipt?>(null)
@@ -303,8 +307,8 @@ class CompanionSyncClient(
 
         val sender = launch {
             connection.send(helloFrame())
-            withTimeout(AUTH_TIMEOUT_MS) { challenge.await() }
-            connection.send(authenticationFrame())
+            val issuedChallenge = withTimeout(AUTH_TIMEOUT_MS) { challenge.await() }
+            connection.send(authenticationFrame(issuedChallenge))
             updateStatus { it.copy(phase = SyncPhase.REGISTERING) }
             connection.send(registerPhoneFrame(phoneId))
             val registered = withTimeout(REGISTRATION_TIMEOUT_MS) { registration.await() }
@@ -317,7 +321,7 @@ class CompanionSyncClient(
         try {
             connection.commands().collect { command ->
                 when (command.commandCase) {
-                    ScooterCommand.CommandCase.CHALLENGE -> challenge.complete(Unit)
+                    ScooterCommand.CommandCase.CHALLENGE -> challenge.complete(command.challenge)
 
                     ScooterCommand.CommandCase.PHONE_REGISTRATION ->
                         registration.complete(command.phoneRegistration.registered)
@@ -490,27 +494,48 @@ class CompanionSyncClient(
             ScooterHello.newBuilder()
                 .setProtocolVersion(PROTOCOL_VERSION)
                 .setScooterId(ByteString.copyFrom(scooterId.bytes))
-                // No identity key exists yet (pending security review). The
-                // development relay routes on the id alone.
-                .setIdentityPublicKey(ByteString.EMPTY)
+                .setIdentityPublicKey(
+                    identity?.publicKey?.let(ByteString::copyFrom) ?: ByteString.EMPTY,
+                )
                 .build()
         )
         .build()
 
-    private fun authenticationFrame(): ScooterFrame = ScooterFrame.newBuilder()
-        .setAuthentication(
+    private fun authenticationFrame(challenge: RelayChallenge): ScooterFrame {
+        val keyPair = identity
+        val relayPublicKey = config().relayPublicKeyBytes()
+        val authentication = if (keyPair != null && relayPublicKey != null) {
+            val (nonce, tag) = RelayAuth.deviceConfirmation(
+                role = RelayAuth.ROLE_SCOOTER,
+                deviceId = scooterId.bytes,
+                devicePrivateKey = keyPair.privateKey,
+                relayId = challenge.relayId.toByteArray(),
+                relayPublicKey = relayPublicKey,
+                challenge = challenge.challenge.toByteArray(),
+            ) ?: throw RelayRejectedException("relay identity proof could not be generated")
+            RelayAuthentication.newBuilder()
+                .setChallengeResponseNonce(ByteString.copyFrom(nonce))
+                .setConfirmationTag(ByteString.copyFrom(tag))
+                .build()
+        } else {
+            // Compatibility with the development relay while stream auth is
+            // disabled. A relay enforcing auth must be configured with its
+            // pinned public key and will reject this placeholder.
             RelayAuthentication.newBuilder()
                 .setChallengeResponseNonce(ByteString.copyFrom(DEV_CHALLENGE_RESPONSE))
                 .build()
-        )
-        .build()
+        }
+        return ScooterFrame.newBuilder().setAuthentication(authentication).build()
+    }
 
     private fun registerPhoneFrame(phoneId: ByteArray): ScooterFrame = ScooterFrame.newBuilder()
         .setRegisterPhone(
             RegisterPhone.newBuilder()
                 .setPhoneId(ByteString.copyFrom(phoneId))
-                // Phone identity keys are part of the pending security review.
-                .setPhoneIdentityPublicKey(ByteString.EMPTY)
+                .setPhoneIdentityPublicKey(
+                    config().phoneIdentityPublicKeyBytes()?.let(ByteString::copyFrom)
+                        ?: ByteString.EMPTY,
+                )
                 .build()
         )
         .build()

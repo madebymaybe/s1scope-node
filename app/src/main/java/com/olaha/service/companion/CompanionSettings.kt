@@ -23,7 +23,9 @@ data class CompanionSettingsDraft(
     val liveIntervalMs: String = CompanionConfig.DEFAULT_LIVE_INTERVAL_MS.toString(),
     val syncDeleteOnUnverifiedAck: Boolean = false,
     val localSyncEnabled: Boolean = false,
-    val localSyncPort: String = CompanionConfig.DEFAULT_LOCAL_SYNC_PORT.toString()
+    val localSyncPort: String = CompanionConfig.DEFAULT_LOCAL_SYNC_PORT.toString(),
+    val relayPublicKeyHex: String = "",
+    val phoneIdentityPublicKeyHex: String = "",
 )
 
 /** Form fields that can carry an inline error or warning. */
@@ -34,8 +36,10 @@ enum class CompanionSettingsField {
     RETENTION,
     RELAY_HOST,
     RELAY_PORT,
+    RELAY_PUBLIC_KEY,
     LOCAL_SYNC_PORT,
     PHONE_ID,
+    PHONE_IDENTITY_PUBLIC_KEY,
     LIVE_INTERVAL,
     SYNC
 }
@@ -63,6 +67,7 @@ data class CompanionSettingsValidation(
  */
 object CompanionSettingsValidator {
     private val PHONE_ID_PATTERN = Regex("^[0-9a-f]{32}$")
+    private val PUBLIC_KEY_PATTERN = Regex("^[0-9a-f]{64}$")
 
     fun validate(
         draft: CompanionSettingsDraft,
@@ -152,6 +157,13 @@ object CompanionSettingsValidator {
                     "Relay port is required when sync is enabled."
         }
 
+        val relayPublicKey = normalizeHex(draft.relayPublicKeyHex)
+        when {
+            relayPublicKey.isNotEmpty() && !PUBLIC_KEY_PATTERN.matches(relayPublicKey) ->
+                errors[CompanionSettingsField.RELAY_PUBLIC_KEY] =
+                    "Relay public key must be exactly 64 hex characters (32 bytes)."
+        }
+
         // The phone id is editable, so a bad value blocks saving instead of
         // being saved silently. Either delivery path must never be enabled
         // without a usable recipient id. A blank id is fine while both are off.
@@ -166,6 +178,13 @@ object CompanionSettingsValidator {
             phoneId.isNotEmpty() && !PHONE_ID_PATTERN.matches(phoneId) ->
                 errors[CompanionSettingsField.PHONE_ID] =
                     "Phone ID may only contain hex digits 0-9 and a-f."
+        }
+
+        val phoneIdentityPublicKey = normalizeHex(draft.phoneIdentityPublicKeyHex)
+        when {
+            phoneIdentityPublicKey.isNotEmpty() && !PUBLIC_KEY_PATTERN.matches(phoneIdentityPublicKey) ->
+                errors[CompanionSettingsField.PHONE_IDENTITY_PUBLIC_KEY] =
+                    "Phone identity public key must be exactly 64 hex characters (32 bytes)."
         }
 
         val liveInterval = draft.liveIntervalMs.trim().toLongOrNull()
@@ -212,7 +231,9 @@ object CompanionSettingsValidator {
                 relayHost = host,
                 relayPort = port ?: 0,
                 relayTls = draft.relayTls,
+                relayPublicKeyHex = relayPublicKey,
                 phoneIdHex = phoneId,
+                phoneIdentityPublicKeyHex = phoneIdentityPublicKey,
                 liveTelemetryEnabled = draft.liveTelemetryEnabled,
                 liveIntervalMs = liveInterval!!,
                 syncDeleteOnUnverifiedAck = draft.syncDeleteOnUnverifiedAck,
@@ -230,7 +251,9 @@ object CompanionSettingsValidator {
      * Accepts the phone id as shown by S1Scope Mobile, which may group the hex
      * digits with spaces, colons or dashes, and normalizes it to lowercase hex.
      */
-    private fun normalizePhoneId(raw: String): String =
+    private fun normalizePhoneId(raw: String): String = normalizeHex(raw)
+
+    private fun normalizeHex(raw: String): String =
         raw.replace(PHONE_ID_SEPARATORS, "").lowercase()
 
     private val PHONE_ID_SEPARATORS = Regex("[\\s:-]")

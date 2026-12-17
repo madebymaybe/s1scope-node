@@ -339,7 +339,8 @@ class TelemetryService : Service() {
             config = { config },
             deliveryPolicy = deliveryPolicy,
             // Live payload v1 is exactly the GET /api/v1/state JSON.
-            liveStateJson = { state.json() }
+            liveStateJson = { state.json() },
+            identity = store.relayIdentity(),
         )
         synchronized(companionLock) {
             if (companionShutdown) {

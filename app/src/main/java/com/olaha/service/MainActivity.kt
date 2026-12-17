@@ -84,8 +84,12 @@ class MainActivity : Activity() {
     private lateinit var relayPortInput: EditText
     private lateinit var relayPortError: TextView
     private lateinit var relayTlsCheck: CheckBox
+    private lateinit var relayPublicKeyInput: EditText
+    private lateinit var relayPublicKeyError: TextView
     private lateinit var phoneIdInput: EditText
     private lateinit var phoneIdError: TextView
+    private lateinit var phoneIdentityPublicKeyInput: EditText
+    private lateinit var phoneIdentityPublicKeyError: TextView
     private lateinit var syncWarning: TextView
     private lateinit var liveTelemetryCheck: CheckBox
     private lateinit var liveIntervalInput: EditText
@@ -557,11 +561,25 @@ class MainActivity : Activity() {
         relayTlsCheck = addCheck(group, "Use TLS for the relay connection", companionConfig.relayTls)
         addInput(
             group,
+            "Relay public key (64 hex characters, 32 bytes)",
+            companionConfig.relayPublicKeyHex,
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        ).let { relayPublicKeyInput = it.first; relayPublicKeyError = it.second }
+        group.addView(bodyText("Pin the relay's public key from the relay administrator."))
+        addInput(
+            group,
             "Phone ID (32 hex characters, 16 bytes)",
             companionConfig.phoneIdHex,
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         ).let { phoneIdInput = it.first; phoneIdError = it.second }
         group.addView(bodyText("Enter the phone ID shown in S1Scope Mobile -> Relay settings"))
+        addInput(
+            group,
+            "Phone identity public key (64 hex characters, 32 bytes)",
+            companionConfig.phoneIdentityPublicKeyHex,
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        ).let { phoneIdentityPublicKeyInput = it.first; phoneIdentityPublicKeyError = it.second }
+        group.addView(bodyText("Copy the public key shown in S1Scope Mobile -> Relay settings. It is not a secret."))
 
         liveTelemetryCheck = addCheck(
             group,
@@ -630,7 +648,12 @@ class MainActivity : Activity() {
         bindMessage(retentionDaysError, validation.errors[CompanionSettingsField.RETENTION])
         bindMessage(relayHostError, validation.errors[CompanionSettingsField.RELAY_HOST])
         bindMessage(relayPortError, validation.errors[CompanionSettingsField.RELAY_PORT])
+        bindMessage(relayPublicKeyError, validation.errors[CompanionSettingsField.RELAY_PUBLIC_KEY])
         bindMessage(localSyncPortError, validation.errors[CompanionSettingsField.LOCAL_SYNC_PORT])
+        bindMessage(
+            phoneIdentityPublicKeyError,
+            validation.errors[CompanionSettingsField.PHONE_IDENTITY_PUBLIC_KEY]
+        )
         bindMessage(liveIntervalError, validation.errors[CompanionSettingsField.LIVE_INTERVAL])
         bindMessage(
             phoneIdError,
@@ -653,6 +676,8 @@ class MainActivity : Activity() {
         companionConfig = config
         // Show the normalized value that was actually persisted.
         phoneIdInput.setText(config.phoneIdHex)
+        relayPublicKeyInput.setText(config.relayPublicKeyHex)
+        phoneIdentityPublicKeyInput.setText(config.phoneIdentityPublicKeyHex)
         liveIntervalInput.setText(config.liveIntervalMs.toString())
         // Restarts only the companion child jobs; HA telemetry keeps running.
         startService(
@@ -676,7 +701,9 @@ class MainActivity : Activity() {
         relayHost = relayHostInput.text.toString(),
         relayPort = relayPortInput.text.toString(),
         relayTls = relayTlsCheck.isChecked,
+        relayPublicKeyHex = relayPublicKeyInput.text.toString(),
         phoneIdHex = phoneIdInput.text.toString(),
+        phoneIdentityPublicKeyHex = phoneIdentityPublicKeyInput.text.toString(),
         liveTelemetryEnabled = liveTelemetryCheck.isChecked,
         liveIntervalMs = liveIntervalInput.text.toString(),
         syncDeleteOnUnverifiedAck = deleteUnverifiedCheck.isChecked,

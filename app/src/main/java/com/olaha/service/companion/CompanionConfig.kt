@@ -2,6 +2,7 @@ package com.olaha.service.companion
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.olaha.protocol.RelayAuth
 import com.olaha.protocol.ScooterId
 
 /**
@@ -38,8 +39,12 @@ data class CompanionConfig(
     val relayPort: Int = 0,
     /** Plaintext is allowed for local development; TLS uses the platform trust store. */
     val relayTls: Boolean = false,
+    /** Pinned relay X25519 public key as 64 hex characters (32 bytes). */
+    val relayPublicKeyHex: String = "",
     /** Recipient phone id as 32 hex characters (16 bytes). One phone for now. */
     val phoneIdHex: String = "",
+    /** Phone's X25519 identity public key as 64 hex characters (32 bytes). */
+    val phoneIdentityPublicKeyHex: String = "",
     val syncBatchMaxRecords: Int = DEFAULT_SYNC_BATCH_MAX_RECORDS,
     val syncBatchMaxBytes: Long = DEFAULT_SYNC_BATCH_MAX_BYTES,
     /** How long the upload loop waits before re-checking the queue when idle. */
@@ -84,7 +89,9 @@ data class CompanionConfig(
         retentionDays = retentionDays.coerceIn(MIN_RETENTION_DAYS, MAX_RETENTION_DAYS),
         relayHost = relayHost.trim(),
         relayPort = relayPort.coerceIn(0, 65535),
+        relayPublicKeyHex = relayPublicKeyHex.trim().lowercase(),
         phoneIdHex = phoneIdHex.trim().lowercase(),
+        phoneIdentityPublicKeyHex = phoneIdentityPublicKeyHex.trim().lowercase(),
         syncBatchMaxRecords = syncBatchMaxRecords.coerceIn(1, MAX_SYNC_BATCH_RECORDS),
         syncBatchMaxBytes = syncBatchMaxBytes.coerceIn(MIN_SYNC_BATCH_BYTES, MAX_SYNC_BATCH_BYTES),
         syncPollIntervalMs = syncPollIntervalMs.coerceIn(
@@ -105,6 +112,22 @@ data class CompanionConfig(
     fun phoneIdBytes(): ByteArray? {
         val hex = phoneIdHex.trim().lowercase()
         if (hex.length != PHONE_ID_HEX_LENGTH) return null
+        return try {
+            CompanionEncoding.fromHex(hex)
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+    }
+
+    /** Pinned relay public key, or null when absent or not exactly 32 bytes. */
+    fun relayPublicKeyBytes(): ByteArray? = identityKeyBytes(relayPublicKeyHex)
+
+    /** Registered phone identity public key, or null when absent/malformed. */
+    fun phoneIdentityPublicKeyBytes(): ByteArray? = identityKeyBytes(phoneIdentityPublicKeyHex)
+
+    private fun identityKeyBytes(raw: String): ByteArray? {
+        val hex = raw.trim().lowercase()
+        if (hex.length != RELAY_KEY_HEX_LENGTH) return null
         return try {
             CompanionEncoding.fromHex(hex)
         } catch (_: IllegalArgumentException) {
@@ -135,6 +158,7 @@ data class CompanionConfig(
         const val MAX_RETENTION_DAYS = 365
 
         const val PHONE_ID_HEX_LENGTH = 32
+        const val RELAY_KEY_HEX_LENGTH = 64
 
         const val DEFAULT_SYNC_BATCH_MAX_RECORDS = 64
         const val MAX_SYNC_BATCH_RECORDS = 512
@@ -187,7 +211,9 @@ class CompanionConfigStore(context: Context) {
         relayHost = prefs.getString(KEY_RELAY_HOST, "") ?: "",
         relayPort = prefs.getInt(KEY_RELAY_PORT, 0),
         relayTls = prefs.getBoolean(KEY_RELAY_TLS, false),
+        relayPublicKeyHex = prefs.getString(KEY_RELAY_PUBLIC_KEY, "") ?: "",
         phoneIdHex = prefs.getString(KEY_PHONE_ID, "") ?: "",
+        phoneIdentityPublicKeyHex = prefs.getString(KEY_PHONE_IDENTITY_PUBLIC_KEY, "") ?: "",
         syncBatchMaxRecords = prefs.getInt(
             KEY_SYNC_BATCH_RECORDS,
             CompanionConfig.DEFAULT_SYNC_BATCH_MAX_RECORDS
@@ -227,7 +253,9 @@ class CompanionConfigStore(context: Context) {
             .putString(KEY_RELAY_HOST, clean.relayHost)
             .putInt(KEY_RELAY_PORT, clean.relayPort)
             .putBoolean(KEY_RELAY_TLS, clean.relayTls)
+            .putString(KEY_RELAY_PUBLIC_KEY, clean.relayPublicKeyHex)
             .putString(KEY_PHONE_ID, clean.phoneIdHex)
+            .putString(KEY_PHONE_IDENTITY_PUBLIC_KEY, clean.phoneIdentityPublicKeyHex)
             .putInt(KEY_SYNC_BATCH_RECORDS, clean.syncBatchMaxRecords)
             .putLong(KEY_SYNC_BATCH_BYTES, clean.syncBatchMaxBytes)
             .putLong(KEY_SYNC_POLL_INTERVAL_MS, clean.syncPollIntervalMs)
@@ -257,6 +285,38 @@ class CompanionConfigStore(context: Context) {
         return created
     }
 
+    /**
+     * Persistent scooter identity used for relay stream proofs. Generated once
+     * per installation; the private key is never exposed through the UI or logs.
+     * A corrupt stored key fails closed rather than silently rebinding the
+     * scooter to a new identity (the relay uses bind-once registration).
+     */
+    fun relayIdentity(): RelayAuth.KeyPair = synchronized(RELAY_IDENTITY_LOCK) {
+        val stored = prefs.getString(KEY_RELAY_IDENTITY_PRIVATE_KEY, null)
+        if (stored != null) {
+            val privateKey = try {
+                CompanionEncoding.fromHex(stored)
+            } catch (error: IllegalArgumentException) {
+                throw IllegalStateException("Stored relay identity is corrupt", error)
+            }
+            if (privateKey.size != RelayAuth.KEY_BYTES) {
+                throw IllegalStateException("Stored relay identity has an invalid size")
+            }
+            return@synchronized RelayAuth.KeyPair(
+                privateKey,
+                RelayAuth.publicKeyOf(privateKey),
+            )
+        }
+        val created = RelayAuth.generateKeyPair()
+        // commit() makes the identity durable before it can be sent to the relay.
+        check(
+            prefs.edit()
+                .putString(KEY_RELAY_IDENTITY_PRIVATE_KEY, CompanionEncoding.toHex(created.privateKey))
+                .commit(),
+        ) { "Could not persist relay identity" }
+        created
+    }
+
     companion object {
         private const val KEY_ENABLED = "companion_enabled"
         private const val KEY_SAMPLE_INTERVAL_MS = "sample_interval_ms"
@@ -266,11 +326,14 @@ class CompanionConfigStore(context: Context) {
         private const val KEY_FSYNC = "fsync_on_append"
         private const val KEY_EVICTION = "eviction_allowed"
         private const val KEY_SCOOTER_ID = "scooter_id_hex"
+        private const val KEY_RELAY_IDENTITY_PRIVATE_KEY = "relay_identity_private_key_hex"
         private const val KEY_SYNC_ENABLED = "sync_enabled"
         private const val KEY_RELAY_HOST = "relay_host"
+        private const val KEY_RELAY_PUBLIC_KEY = "relay_public_key_hex"
         private const val KEY_RELAY_PORT = "relay_port"
         private const val KEY_RELAY_TLS = "relay_tls"
         private const val KEY_PHONE_ID = "phone_id_hex"
+        private const val KEY_PHONE_IDENTITY_PUBLIC_KEY = "phone_identity_public_key_hex"
         private const val KEY_SYNC_BATCH_RECORDS = "sync_batch_max_records"
         private const val KEY_SYNC_BATCH_BYTES = "sync_batch_max_bytes"
         private const val KEY_SYNC_POLL_INTERVAL_MS = "sync_poll_interval_ms"
@@ -279,5 +342,6 @@ class CompanionConfigStore(context: Context) {
         private const val KEY_SYNC_DELETE_UNVERIFIED = "sync_delete_on_unverified_ack"
         private const val KEY_LOCAL_SYNC_ENABLED = "local_sync_enabled"
         private const val KEY_LOCAL_SYNC_PORT = "local_sync_port"
+        private val RELAY_IDENTITY_LOCK = Any()
     }
 }
