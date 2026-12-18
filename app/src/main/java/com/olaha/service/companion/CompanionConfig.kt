@@ -79,7 +79,17 @@ data class CompanionConfig(
      * companion pairing work), so it is opt-in.
      */
     val localSyncEnabled: Boolean = false,
-    val localSyncPort: Int = DEFAULT_LOCAL_SYNC_PORT
+    val localSyncPort: Int = DEFAULT_LOCAL_SYNC_PORT,
+
+    /**
+     * Epoch of [relayPublicKeyHex] as provisioned by S1Scope Mobile over the
+     * paired LAN API (see [CompanionProvisioner]). Monotonically increasing:
+     * a phone may only move the scooter's pinned key forward to a higher
+     * epoch, never roll it back, so a stale phone cannot clobber a key
+     * rotation delivered by a newer app release. 0 means never provisioned
+     * by a phone (manual entry only).
+     */
+    val relayKeyEpoch: Int = 0
 ) {
     /** Clamps values loaded from storage to sane bounds instead of trusting them. */
     fun sanitized(): CompanionConfig = copy(
@@ -90,6 +100,7 @@ data class CompanionConfig(
         relayHost = relayHost.trim(),
         relayPort = relayPort.coerceIn(0, 65535),
         relayPublicKeyHex = relayPublicKeyHex.trim().lowercase(),
+        relayKeyEpoch = relayKeyEpoch.coerceAtLeast(0),
         phoneIdHex = phoneIdHex.trim().lowercase(),
         phoneIdentityPublicKeyHex = phoneIdentityPublicKeyHex.trim().lowercase(),
         syncBatchMaxRecords = syncBatchMaxRecords.coerceIn(1, MAX_SYNC_BATCH_RECORDS),
@@ -212,6 +223,7 @@ class CompanionConfigStore(context: Context) {
         relayPort = prefs.getInt(KEY_RELAY_PORT, 0),
         relayTls = prefs.getBoolean(KEY_RELAY_TLS, false),
         relayPublicKeyHex = prefs.getString(KEY_RELAY_PUBLIC_KEY, "") ?: "",
+        relayKeyEpoch = prefs.getInt(KEY_RELAY_PUBLIC_KEY_EPOCH, 0),
         phoneIdHex = prefs.getString(KEY_PHONE_ID, "") ?: "",
         phoneIdentityPublicKeyHex = prefs.getString(KEY_PHONE_IDENTITY_PUBLIC_KEY, "") ?: "",
         syncBatchMaxRecords = prefs.getInt(
@@ -254,6 +266,7 @@ class CompanionConfigStore(context: Context) {
             .putInt(KEY_RELAY_PORT, clean.relayPort)
             .putBoolean(KEY_RELAY_TLS, clean.relayTls)
             .putString(KEY_RELAY_PUBLIC_KEY, clean.relayPublicKeyHex)
+            .putInt(KEY_RELAY_PUBLIC_KEY_EPOCH, clean.relayKeyEpoch)
             .putString(KEY_PHONE_ID, clean.phoneIdHex)
             .putString(KEY_PHONE_IDENTITY_PUBLIC_KEY, clean.phoneIdentityPublicKeyHex)
             .putInt(KEY_SYNC_BATCH_RECORDS, clean.syncBatchMaxRecords)
@@ -330,6 +343,7 @@ class CompanionConfigStore(context: Context) {
         private const val KEY_SYNC_ENABLED = "sync_enabled"
         private const val KEY_RELAY_HOST = "relay_host"
         private const val KEY_RELAY_PUBLIC_KEY = "relay_public_key_hex"
+        private const val KEY_RELAY_PUBLIC_KEY_EPOCH = "relay_public_key_epoch"
         private const val KEY_RELAY_PORT = "relay_port"
         private const val KEY_RELAY_TLS = "relay_tls"
         private const val KEY_PHONE_ID = "phone_id_hex"

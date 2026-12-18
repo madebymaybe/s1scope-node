@@ -304,7 +304,7 @@ class LocalSyncServerTest {
                 val failure = runCatching { phone.nextDelivery() }.exceptionOrNull()
                 assertTrue("expected a gRPC failure, got $failure", failure is StatusException)
                 assertEquals(
-                    Status.Code.PERMISSION_DENIED,
+                    Status.Code.UNAVAILABLE,
                     (failure as StatusException).status.code
                 )
             }

@@ -61,6 +61,7 @@ class MainActivity : Activity() {
 
     private lateinit var pairingText: TextView
     private lateinit var pairingQr: ImageView
+    private lateinit var advancedContainer: LinearLayout
     private var pairingTextColor: Int = 0
     private var pairingQrSize: Int = 0
     private var pairingQrPayload: String? = null
@@ -133,14 +134,32 @@ class MainActivity : Activity() {
             setPadding(24, 24, 24, 24)
         }
         root.addView(pairingSection())
-        root.addView(divider())
-        root.addView(statusSection())
-        root.addView(divider())
-        root.addView(settingsSection())
-        root.addView(divider())
-        root.addView(bleUnlockSection())
-        root.addView(divider())
-        root.addView(canCaptureSection())
+        val advanced = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        advanced.addView(divider())
+        advanced.addView(statusSection())
+        advanced.addView(divider())
+        advanced.addView(settingsSection())
+        advanced.addView(divider())
+        advanced.addView(bleUnlockSection())
+        advanced.addView(divider())
+        advanced.addView(canCaptureSection())
+        advancedContainer = advanced
+        root.addView(Button(this).apply {
+            text = "Show advanced settings & diagnostics"
+            setOnClickListener {
+                val show = advancedContainer.visibility != View.VISIBLE
+                advancedContainer.visibility = if (show) View.VISIBLE else View.GONE
+                text = if (show) {
+                    "Hide advanced settings & diagnostics"
+                } else {
+                    "Show advanced settings & diagnostics"
+                }
+            }
+        })
+        root.addView(advanced)
         setContentView(ScrollView(this).apply { addView(root) })
         requestLocationPermissionIfNeeded()
     }
@@ -341,7 +360,7 @@ class MainActivity : Activity() {
             }
             addView(pairingQr)
             addView(TextView(this@MainActivity).apply {
-                text = "Scan for pairing"
+                text = "Scan with S1Scope Mobile"
                 textSize = 11f
                 gravity = Gravity.CENTER
                 setPadding(0, 8, 0, 0)
@@ -380,16 +399,15 @@ class MainActivity : Activity() {
         pairingText.text = buildString {
             appendLine("S1Scope Node")
             appendLine("Version ${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})")
-            appendLine()
             appendLine("Service status: running")
             appendLine("API host: ${host.ifBlank { "discover via mDNS" }}")
             appendLine("API port: 8765")
             appendLine()
-            appendLine("Home Assistant pairing code:")
+            appendLine("S1Scope Mobile pairing code:")
             appendLine(pairingCode)
             appendLine()
-            appendLine("Open Home Assistant and add OlaHA Telemetry Service.")
-            appendLine("Use mDNS discovery, then enter this code.")
+            appendLine("Scan the QR with S1Scope Mobile, or enter this code")
+            appendLine("under Advanced: manual entry.")
             appendLine()
             appendLine("API key fallback:")
             append(apiKey)
@@ -434,6 +452,14 @@ class MainActivity : Activity() {
 
     private fun refreshCompanionStatus() {
         if (!::statusText.isInitialized) return
+        // Re-read the stored config so phone-provisioned relay keys (the
+        // three read-only fields) appear without reopening the screen.
+        companionConfig = CompanionConfigStore(this).load()
+        if (::relayPublicKeyInput.isInitialized) {
+            relayPublicKeyInput.setText(companionConfig.relayPublicKeyHex)
+            phoneIdInput.setText(companionConfig.phoneIdHex)
+            phoneIdentityPublicKeyInput.setText(companionConfig.phoneIdentityPublicKeyHex)
+        }
         val sampler = TelemetryService.currentCompanionStatus()
         val queue = TelemetryService.currentQueueStatus()
         val sync = TelemetryService.currentSyncStatus()
@@ -565,21 +591,35 @@ class MainActivity : Activity() {
             companionConfig.relayPublicKeyHex,
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         ).let { relayPublicKeyInput = it.first; relayPublicKeyError = it.second }
-        group.addView(bodyText("Pin the relay's public key from the relay administrator."))
+        group.addView(bodyText(
+            "Auto-provisioned from S1Scope Mobile over the paired LAN connection " +
+                "(epoch ${companionConfig.relayKeyEpoch}). To change the pin, edit it on the phone."
+        ))
         addInput(
             group,
             "Phone ID (32 hex characters, 16 bytes)",
             companionConfig.phoneIdHex,
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         ).let { phoneIdInput = it.first; phoneIdError = it.second }
-        group.addView(bodyText("Enter the phone ID shown in S1Scope Mobile -> Relay settings"))
+        group.addView(bodyText(
+            "Auto-provisioned from S1Scope Mobile over the paired LAN connection."
+        ))
         addInput(
             group,
             "Phone identity public key (64 hex characters, 32 bytes)",
             companionConfig.phoneIdentityPublicKeyHex,
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         ).let { phoneIdentityPublicKeyInput = it.first; phoneIdentityPublicKeyError = it.second }
-        group.addView(bodyText("Copy the public key shown in S1Scope Mobile -> Relay settings. It is not a secret."))
+        // Provisioned by the phone over the paired LAN API; read-only here so
+        // nobody has to type hex on the head unit. The values still flow
+        // through currentDraft()/Save-Apply unchanged.
+        relayPublicKeyInput.isEnabled = false
+        phoneIdInput.isEnabled = false
+        phoneIdentityPublicKeyInput.isEnabled = false
+        group.addView(bodyText(
+            "Auto-provisioned from S1Scope Mobile over the paired LAN connection. " +
+                "It is not a secret."
+        ))
 
         liveTelemetryCheck = addCheck(
             group,

@@ -211,9 +211,13 @@ class LocalPhoneRelayService(
         val configured = cfg.phoneIdBytes()
         val claimed = hello.phoneId.toByteArray()
         if (configured != null && claimed.isNotEmpty() && !claimed.contentEquals(configured)) {
+            // A freshly paired phone has a new id and may connect before its
+            // provisioning push reaches the scooter/restarts this server.
+            // Return a retryable status so the phone retries until the new id
+            // is applied; invalid API keys still fail as UNAUTHENTICATED.
             recordError("phone id mismatch")
-            throw Status.PERMISSION_DENIED
-                .withDescription("this scooter serves a different phone")
+            throw Status.UNAVAILABLE
+                .withDescription("this scooter serves a different phone; retry after provisioning")
                 .asException()
         }
         send(challengeDelivery())

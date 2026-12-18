@@ -20,6 +20,8 @@ import com.olaha.protocol.ScooterId
 import com.olaha.service.companion.CompanionConfig
 import com.olaha.service.companion.CompanionConfigStore
 import com.olaha.service.companion.CompanionEncoding
+import com.olaha.service.companion.CompanionProvisionOutcome
+import com.olaha.service.companion.CompanionProvisioner
 import com.olaha.service.companion.CompanionSampler
 import com.olaha.service.companion.CompanionSyncClient
 import com.olaha.service.companion.DeliveryPolicy
@@ -36,6 +38,7 @@ import com.olaha.service.companion.SyncStateStore
 import com.olaha.service.companion.SyncStatus
 import com.olaha.service.ble.BinderUnlockActuator
 import com.olaha.service.ble.BleConfigStore
+import com.olaha.service.ble.BleSecrets
 import com.olaha.service.ble.BleUnlockController
 import com.olaha.service.ble.BleUnlockStatus
 import com.olaha.service.ble.BleVehicleSnapshot
@@ -128,6 +131,47 @@ class TelemetryService : Service() {
             // Read fresh per request so a rotation applies without a restart;
             // the secret value itself is never logged.
             bleSecretHex = { bleConfigStore.load().bleSecretHex },
+            // Phone-driven BLE setup: generate a secret when none exists and
+            // apply the requested connection/proximity unlock flags. Values
+            // are persisted then BLE unlock restarts; the secret is fetched
+            // separately over the authenticated LAN API.
+            onBleSetup = { connectionUnlock, proximityUnlock ->
+                val current = bleConfigStore.load()
+                val secret = if (current.secretProvisioned) {
+                    current.bleSecretHex
+                } else {
+                    BleSecrets.generateHex()
+                }
+                bleConfigStore.save(
+                    current.copy(
+                        connectionUnlockEnabled = connectionUnlock,
+                        proximityUnlockEnabled = proximityUnlock,
+                        bleSecretHex = secret,
+                    )
+                )
+                startService(
+                    Intent(this, TelemetryService::class.java)
+                        .setAction(ACTION_RESTART_BLE_UNLOCK)
+                )
+                true
+            },
+            // Phone-provisioned relay keys (LAN API key already checked by
+            // ApiServer): validate against the stored config, persist, then
+            // restart only the companion jobs — same path as Save/Apply.
+            onCompanionProvision = { provisionRequest ->
+                val store = CompanionConfigStore(this)
+                when (val outcome = CompanionProvisioner.applyTo(store.load(), provisionRequest)) {
+                    is CompanionProvisionOutcome.Applied -> {
+                        store.save(outcome.config)
+                        startService(
+                            Intent(this, TelemetryService::class.java)
+                                .setAction(ACTION_RESTART_COMPANION)
+                        )
+                        outcome
+                    }
+                    else -> outcome
+                }
+            },
             onReady = {
                 nsd = NsdAdvertiser(this).also { it.start() }
                 // Broadcast fallback for networks/head units where mDNS

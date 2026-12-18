@@ -7,6 +7,9 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
+import com.olaha.service.companion.CompanionConfig
+import com.olaha.service.companion.CompanionProvisionOutcome
+import com.olaha.service.companion.CompanionProvisionRequest
 import org.junit.Test
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -30,6 +33,12 @@ class ApiServerTest {
     private var port: Int = 0
     private val pairingCode = AtomicReference(PAIRING_CODE)
     private val bleSecretHex = AtomicReference("")
+    private val provisionRequest = AtomicReference<CompanionProvisionRequest?>(null)
+    private val provisionOutcome = AtomicReference<CompanionProvisionOutcome>(
+        CompanionProvisionOutcome.Invalid("unset")
+    )
+    private val bleSetupRequest = AtomicReference<Pair<Boolean, Boolean>?>(null)
+    private val bleSetupResult = AtomicReference(true)
 
     @Before
     fun setUp() {
@@ -174,6 +183,154 @@ class ApiServerTest {
             response.body
         )
         assertFalse("404 body leaked the stored value", response.body.contains(malformed))
+    }
+
+    @Test
+    fun companionProvisionWithApiKeyAppliesAndReturnsEpoch() {
+        provisionOutcome.set(
+            CompanionProvisionOutcome.Applied(CompanionConfig(relayKeyEpoch = 3))
+        )
+        val body = """{"phone_id_hex":"$PROVISION_PHONE_ID","phone_identity_public_key_hex":"$PROVISION_PHONE_KEY","relay_public_key_hex":"$PROVISION_RELAY_KEY","relay_key_epoch":3,"relay_host":"relay.example.com","relay_port":443,"relay_tls":true,"sync_enabled":true,"local_sync_enabled":true}"""
+        val response = request(
+            "POST /api/v1/companion/provision HTTP/1.1",
+            headers = mapOf(
+                "X-Api-Key" to API_KEY,
+                "Content-Type" to "application/json"
+            ),
+            body = body
+        )
+
+        assertEquals("200 OK", response.status)
+        assertTrue(response.body.contains("\"relay_key_epoch\":3"))
+        val captured = provisionRequest.get()!!
+        assertEquals(PROVISION_PHONE_ID, captured.phoneIdHex)
+        assertEquals(PROVISION_PHONE_KEY, captured.phoneIdentityPublicKeyHex)
+        assertEquals(PROVISION_RELAY_KEY, captured.relayPublicKeyHex)
+        assertEquals(3, captured.relayKeyEpoch)
+        assertEquals("relay.example.com", captured.relayHost)
+        assertEquals(443, captured.relayPort)
+        assertTrue(captured.relayTls)
+        assertTrue(captured.syncEnabled)
+        assertTrue(captured.localSyncEnabled)
+    }
+
+    @Test
+    fun bleSetupWithApiKeyAppliesRequestedFlags() {
+        val response = request(
+            "POST /api/v1/ble/setup HTTP/1.1",
+            headers = mapOf(
+                "X-Api-Key" to API_KEY,
+                "Content-Type" to "application/json"
+            ),
+            body = """{"connection_unlock_enabled":true,"proximity_unlock_enabled":true}"""
+        )
+
+        assertEquals("200 OK", response.status)
+        assertEquals(true to true, bleSetupRequest.get())
+        assertTrue(response.body.contains("\"ok\":true"))
+    }
+
+    @Test
+    fun bleSetupRequiresApiKeyAndPost() {
+        val missing = request(
+            "POST /api/v1/ble/setup HTTP/1.1",
+            headers = mapOf("Content-Type" to "application/json"),
+            body = """{"connection_unlock_enabled":true}"""
+        )
+        assertEquals("401 Unauthorized", missing.status)
+        assertEquals(null, bleSetupRequest.get())
+
+        val wrongMethod = request(
+            "GET /api/v1/ble/setup HTTP/1.1",
+            headers = mapOf("X-Api-Key" to API_KEY)
+        )
+        assertEquals("405 Method Not Allowed", wrongMethod.status)
+        assertEquals(null, bleSetupRequest.get())
+
+        val malformed = request(
+            "POST /api/v1/ble/setup HTTP/1.1",
+            headers = mapOf(
+                "X-Api-Key" to API_KEY,
+                "Content-Type" to "application/json"
+            ),
+            body = "not json"
+        )
+        assertEquals("400 Bad Request", malformed.status)
+    }
+
+    @Test
+    fun bleSetupReportsFailure() {
+        bleSetupResult.set(false)
+        val response = request(
+            "POST /api/v1/ble/setup HTTP/1.1",
+            headers = mapOf(
+                "X-Api-Key" to API_KEY,
+                "Content-Type" to "application/json"
+            ),
+            body = """{"connection_unlock_enabled":true}"""
+        )
+
+        assertEquals("500 Internal Server Error", response.status)
+    }
+
+    @Test
+    fun companionProvisionRequiresApiKey() {
+        val body = """{"phone_id_hex":"$PROVISION_PHONE_ID","phone_identity_public_key_hex":"$PROVISION_PHONE_KEY","relay_public_key_hex":"$PROVISION_RELAY_KEY","relay_key_epoch":1}"""
+        val missing = request(
+            "POST /api/v1/companion/provision HTTP/1.1",
+            headers = mapOf("Content-Type" to "application/json"),
+            body = body
+        )
+
+        assertEquals("401 Unauthorized", missing.status)
+        assertEquals("""{"detail":"invalid API key"}""", missing.body)
+        assertEquals(null, provisionRequest.get())
+    }
+
+    @Test
+    fun companionProvisionRejectsNonPost() {
+        val response = request(
+            "GET /api/v1/companion/provision HTTP/1.1",
+            headers = mapOf("X-Api-Key" to API_KEY)
+        )
+
+        assertEquals("405 Method Not Allowed", response.status)
+        assertEquals(null, provisionRequest.get())
+    }
+
+    @Test
+    fun companionProvisionMapsRollbackAndInvalidOutcomes() {
+        val headers = mapOf(
+            "X-Api-Key" to API_KEY,
+            "Content-Type" to "application/json"
+        )
+        val body = """{"phone_id_hex":"$PROVISION_PHONE_ID","phone_identity_public_key_hex":"$PROVISION_PHONE_KEY","relay_public_key_hex":"$PROVISION_RELAY_KEY","relay_key_epoch":1}"""
+
+        provisionOutcome.set(CompanionProvisionOutcome.RollbackRejected)
+        val rollback = request(
+            "POST /api/v1/companion/provision HTTP/1.1",
+            headers = headers,
+            body = body
+        )
+        assertEquals("409 Conflict", rollback.status)
+        assertTrue(rollback.body.contains("rollback"))
+
+        provisionOutcome.set(CompanionProvisionOutcome.Invalid("phone_id_hex"))
+        val invalid = request(
+            "POST /api/v1/companion/provision HTTP/1.1",
+            headers = headers,
+            body = body
+        )
+        assertEquals("400 Bad Request", invalid.status)
+        assertTrue(invalid.body.contains("phone_id_hex"))
+        assertFalse("400 body leaked a value", invalid.body.contains(PROVISION_PHONE_ID))
+
+        val malformed = request(
+            "POST /api/v1/companion/provision HTTP/1.1",
+            headers = headers,
+            body = "not json"
+        )
+        assertEquals("400 Bad Request", malformed.status)
     }
 
     @Test
@@ -522,12 +679,23 @@ class ApiServerTest {
             pairingCode.set(ROTATED_PAIRING_CODE)
             true
         },
-        bleSecretHexSource: () -> String = { bleSecretHex.get() }
+        bleSecretHexSource: () -> String = { bleSecretHex.get() },
+        onCompanionProvision: (
+            (CompanionProvisionRequest) -> CompanionProvisionOutcome
+        ) = { provisionRequest.set(it); provisionOutcome.get() },
+        onBleSetup: (Boolean, Boolean) -> Boolean = { connection, proximity ->
+            bleSetupRequest.set(connection to proximity)
+            bleSetupResult.get()
+        }
     ) {
         server?.stop()
         server = null
         pairingCode.set(PAIRING_CODE)
         bleSecretHex.set("")
+        provisionRequest.set(null)
+        provisionOutcome.set(CompanionProvisionOutcome.Invalid("unset"))
+        bleSetupRequest.set(null)
+        bleSetupResult.set(true)
         port = ServerSocket(0).use { it.localPort }
         val ready = CountDownLatch(1)
         val started = ApiServer(
@@ -536,6 +704,8 @@ class ApiServerTest {
             pairingCode = pairingCodeSource,
             consumePairingCode = consumePairingCode,
             bleSecretHex = bleSecretHexSource,
+            onBleSetup = onBleSetup,
+            onCompanionProvision = onCompanionProvision,
             onReady = {
                 ready.countDown()
                 onReady()
@@ -652,5 +822,8 @@ class ApiServerTest {
         private const val PAIRING_CODE = "123456"
         private const val ROTATED_PAIRING_CODE = "654321"
         private val BLE_SECRET_HEX = "0123456789abcdef".repeat(4)
+        private val PROVISION_PHONE_ID = "ffeeddccbbaa99887766554433221100"
+        private val PROVISION_PHONE_KEY = "11".repeat(32)
+        private val PROVISION_RELAY_KEY = "22".repeat(32)
     }
 }

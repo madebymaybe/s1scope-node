@@ -1,6 +1,8 @@
 package com.olaha.service
 
 import android.util.Log
+import com.olaha.service.companion.CompanionProvisionOutcome
+import com.olaha.service.companion.CompanionProvisionRequest
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
@@ -31,9 +33,15 @@ import org.json.JSONObject
  * (or the head unit's own hotspot) only - never expose it to a public network.
  *
  * Method handling: GET/HEAD are allowed on the health, state and ble-secret
- * routes, POST on the pairing route. A non-POST request to /api/v1/pair now returns 405
- * without an auth check; older versions fell through to 401/404. Home
- * Assistant only uses POST for pairing, so this is an intentional change.
+ * routes, POST on the pairing, companion-provisioning and BLE-setup routes. A non-POST
+ * request to /api/v1/pair now returns 405 without an auth check; older
+ * versions fell through to 401/404. Home Assistant only uses POST for
+ * pairing, so this is an intentional change. The provisioning route
+ * (`POST /api/v1/companion/provision`) is the one authenticated write beyond
+ * pairing: S1Scope Mobile pushes its phone id / identity public key and the
+ * pinned relay key there so nobody has to type hex on the head unit. All
+ * values are public keys (not secrets), but only the outcome — never a
+ * value — is logged.
  */
 class ApiServer(
     private val state: StateStore,
@@ -52,6 +60,22 @@ class ApiServer(
      * Its value must never be logged.
      */
     private val bleSecretHex: () -> String = { "" },
+    /**
+     * Generates a BLE secret if needed and applies the requested unlock
+     * enablement flags, persisting and restarting BLE unlock. Returns true
+     * when applied. The secret is never returned or logged here; the phone
+     * fetches it through the existing ble-secret endpoint.
+     */
+    private val onBleSetup: (Boolean, Boolean) -> Boolean = { _, _ -> false },
+    /**
+     * Applies a phone-provisioned companion update (see
+     * [CompanionProvisionRequest]) and reports the outcome. The default
+     * rejects everything; production wiring persists via
+     * `CompanionConfigStore` and restarts the companion jobs.
+     */
+    private val onCompanionProvision: (
+        (CompanionProvisionRequest) -> CompanionProvisionOutcome
+    ) = { CompanionProvisionOutcome.Invalid("provisioning_unavailable") },
     private val onReady: () -> Unit,
     private val port: Int = 8765,
     private val readTimeoutMs: Int = READ_TIMEOUT_MS,
@@ -329,6 +353,53 @@ class ApiServer(
                             responseBody = state.json()
                         }
                     }
+                    "/api/v1/ble/setup" -> when {
+                        !authorized -> {
+                            status = "401 Unauthorized"
+                            responseBody = """{"detail":"invalid API key"}"""
+                        }
+                        method != "POST" -> {
+                            status = METHOD_NOT_ALLOWED
+                            responseBody = """{"detail":"method not allowed"}"""
+                        }
+                        else -> {
+                            val json = try {
+                                if (body.isBlank()) JSONObject() else JSONObject(body)
+                            } catch (_: Exception) {
+                                null
+                            }
+                            if (json == null) {
+                                status = "400 Bad Request"
+                                responseBody = """{"detail":"malformed request"}"""
+                            } else {
+                                val connection = if (json.has("connection_unlock_enabled")) {
+                                    json.optBoolean("connection_unlock_enabled", false)
+                                } else {
+                                    true
+                                }
+                                val proximity = json.optBoolean("proximity_unlock_enabled", false)
+                                val ok = runCatching {
+                                    onBleSetup(connection, proximity)
+                                }.getOrDefault(false)
+                                if (ok) {
+                                    Log.i(
+                                        TAG,
+                                        "BLE setup applied connection=$connection proximity=$proximity"
+                                    )
+                                    status = "200 OK"
+                                    responseBody = JSONObject()
+                                        .put("ok", true)
+                                        .put("connection_unlock_enabled", connection)
+                                        .put("proximity_unlock_enabled", proximity)
+                                        .toString()
+                                } else {
+                                    Log.w(TAG, "BLE setup failed")
+                                    status = "500 Internal Server Error"
+                                    responseBody = """{"detail":"BLE setup failed"}"""
+                                }
+                            }
+                        }
+                    }
                     "/api/v1/ble-secret" -> when {
                         !authorized -> {
                             status = "401 Unauthorized"
@@ -351,6 +422,88 @@ class ApiServer(
                                 status = "404 Not Found"
                                 responseBody =
                                     """{"detail":"ble secret not provisioned"}"""
+                            }
+                        }
+                    }
+                    "/api/v1/companion/provision" -> when {
+                        !authorized -> {
+                            status = "401 Unauthorized"
+                            responseBody = """{"detail":"invalid API key"}"""
+                        }
+                        method != "POST" -> {
+                            status = METHOD_NOT_ALLOWED
+                            responseBody = """{"detail":"method not allowed"}"""
+                        }
+                        else -> {
+                            // Public values only; log the outcome, never a value.
+                            val json = try {
+                                JSONObject(body)
+                            } catch (_: Exception) {
+                                null
+                            }
+                            if (json == null) {
+                                status = "400 Bad Request"
+                                responseBody = """{"detail":"malformed request"}"""
+                            } else {
+                                val provisionRequest = CompanionProvisionRequest(
+                                    phoneIdHex = json.optString("phone_id_hex"),
+                                    phoneIdentityPublicKeyHex =
+                                        json.optString("phone_identity_public_key_hex"),
+                                    relayPublicKeyHex = json.optString("relay_public_key_hex"),
+                                    relayKeyEpoch = if (json.has("relay_key_epoch")) {
+                                        json.optInt("relay_key_epoch", -1)
+                                    } else {
+                                        -1
+                                    },
+                                    relayHost = json.optString("relay_host"),
+                                    relayPort = if (json.has("relay_port")) {
+                                        json.optInt("relay_port", -1)
+                                    } else {
+                                        0
+                                    },
+                                    relayTls = json.optBoolean("relay_tls", false),
+                                    syncEnabled = json.optBoolean("sync_enabled", false),
+                                    localSyncEnabled = json.optBoolean("local_sync_enabled", false),
+                                )
+                                when (
+                                    val outcome = runCatching {
+                                        onCompanionProvision(provisionRequest)
+                                    }.getOrNull()
+                                ) {
+                                    is CompanionProvisionOutcome.Applied -> {
+                                        Log.i(
+                                            TAG,
+                                            "companion provisioning applied " +
+                                                "epoch=${outcome.config.relayKeyEpoch}"
+                                        )
+                                        status = "200 OK"
+                                        responseBody = JSONObject()
+                                            .put("ok", true)
+                                            .put("relay_key_epoch", outcome.config.relayKeyEpoch)
+                                            .toString()
+                                    }
+                                    CompanionProvisionOutcome.RollbackRejected -> {
+                                        Log.w(TAG, "companion provisioning rejected: epoch rollback")
+                                        status = "409 Conflict"
+                                        responseBody =
+                                            """{"detail":"relay key epoch rollback rejected"}"""
+                                    }
+                                    is CompanionProvisionOutcome.Invalid -> {
+                                        Log.w(
+                                            TAG,
+                                            "companion provisioning rejected: invalid ${outcome.field}"
+                                        )
+                                        status = "400 Bad Request"
+                                        responseBody = JSONObject()
+                                            .put("detail", "invalid ${outcome.field}")
+                                            .toString()
+                                    }
+                                    null -> {
+                                        Log.w(TAG, "companion provisioning failed")
+                                        status = "500 Internal Server Error"
+                                        responseBody = """{"detail":"provisioning failed"}"""
+                                    }
+                                }
                             }
                         }
                     }
