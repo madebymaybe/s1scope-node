@@ -1,20 +1,20 @@
-# s1scope-node
+# S1Scope Node
 
 [![CI](https://github.com/madebymaybe/s1scope-node/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/madebymaybe/s1scope-node/actions/workflows/ci.yml)
 
-The Android head-unit service for the Ola S1. It runs on the scooter's Android
-unit, talks to the local `wifican` service, decodes the community CAN database,
-and exposes a read-only telemetry API on port `8765`. It also samples telemetry
-into a durable on-device queue for the companion phone app.
+S1Scope Node is the Android head-unit service for the Ola S1. It runs on the
+scooter's Android unit, talks to the local `wifican` service, decodes the
+community CAN database, and exposes a read-only telemetry API on port `8765`.
+It also samples telemetry into a durable on-device queue for S1Scope Mobile.
 
 This is one of three repositories split out of the earlier combined checkout:
 
 | Repository | Contents |
 |------------|----------|
-| **s1scope-node** (this one) | Android head-unit service |
-| [s1scope-mobile](https://github.com/madebymaybe/s1scope-mobile) | Android companion app and optional self-hosted relay |
+| **s1scope-node** (this one) | S1Scope Node Android head-unit service |
+| [s1scope-mobile](https://github.com/madebymaybe/s1scope-mobile) | S1Scope Mobile Android phone app and optional self-hosted S1Scope Relay |
 | [s1scope-protocol](https://github.com/madebymaybe/s1scope-protocol) | Shared record/protocol code and design documents |
-| [ola-ha](https://github.com/madebymaybe/ola-ha) | Home Assistant integration |
+| [ola-ha](https://github.com/madebymaybe/ola-ha) | S1Scope for Home Assistant integration (legacy repo name) |
 
 ## Layout
 
@@ -62,10 +62,10 @@ access token with read access to `madebymaybe/s1scope-protocol`. Without it the
 job stops with an explicit "missing token" error instead of failing inside
 Gradle. GitHub Actions cannot be run locally; use the Gradle commands above.
 
-## Companion pipeline settings
+## S1Scope Mobile sync settings
 
-The activity also shows a **Companion pipeline settings** section, separate from
-the Home Assistant pairing state (changing it never touches the HA API key):
+The activity also shows a **S1Scope Mobile sync settings** section, separate from
+Home Assistant pairing (changing it never touches the HA API key):
 
 - **Sampler** - enable/disable (on by default), sample interval (ms), full
   refresh every N samples, queue cap (MB), retention days (default 7), fsync on
@@ -79,8 +79,8 @@ the Home Assistant pairing state (changing it never touches the HA API key):
   ack. It is off by default; enabling it violates the relay trust model
   (ADR-0004).
 
-Saving restarts only the companion child jobs; the Home Assistant telemetry
-service keeps running.
+Saving restarts only the S1Scope Mobile sync jobs; Home Assistant telemetry
+keeps running.
 
 ## Install and start
 

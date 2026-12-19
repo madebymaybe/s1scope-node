@@ -388,7 +388,7 @@ class MainActivity : Activity() {
                 appendLine("Version ${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})")
                 appendLine()
                 appendLine("PAIRING UNAVAILABLE: the pairing state could not be persisted.")
-                appendLine("Check the head unit's storage and restart the telemetry service.")
+                appendLine("Check the head unit's storage and restart S1Scope Node.")
                 appendLine()
                 appendLine("API key fallback:")
                 append(apiKey)
@@ -427,14 +427,14 @@ class MainActivity : Activity() {
 
     private fun statusSection(): LinearLayout {
         val group = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        group.addView(sectionTitle("Companion live status"))
+        group.addView(sectionTitle("S1Scope Mobile sync status"))
         statusText = TextView(this).apply {
             textSize = 12f
             typeface = Typeface.MONOSPACE
             setTextIsSelectable(true)
             setBackgroundColor(0xFFF2F2F2.toInt())
             setPadding(16, 16, 16, 16)
-            text = "Waiting for the telemetry service..."
+            text = "Waiting for S1Scope Node..."
         }
         group.addView(statusText)
         locationHint = TextView(this).apply {
@@ -535,14 +535,14 @@ class MainActivity : Activity() {
 
     private fun settingsSection(): LinearLayout {
         val group = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        group.addView(sectionTitle("Companion pipeline settings"))
+        group.addView(sectionTitle("S1Scope Mobile sync settings"))
         group.addView(bodyText(
-            "Separate from the Home Assistant pairing above. These values live in their own " +
+            "Separate from Home Assistant pairing above. These values live in their own " +
                 "preferences and never change the HA API key or pairing state."
         ))
 
         group.addView(subTitle("Sampler"))
-        samplerEnabledCheck = addCheck(group, "Enable companion sampler", companionConfig.enabled)
+        samplerEnabledCheck = addCheck(group, "Enable sampler", companionConfig.enabled)
         addInput(
             group,
             "Sample interval (ms)",
@@ -842,7 +842,7 @@ class MainActivity : Activity() {
             setTextIsSelectable(true)
             setBackgroundColor(0xFFF2F2F2.toInt())
             setPadding(16, 16, 16, 16)
-            text = "Waiting for the telemetry service..."
+            text = "Waiting for S1Scope Node..."
         }
         group.addView(bleStatusText)
         return group
@@ -1000,7 +1000,7 @@ class MainActivity : Activity() {
             setTextIsSelectable(true)
             setBackgroundColor(0xFFF2F2F2.toInt())
             setPadding(16, 16, 16, 16)
-            text = "Waiting for the telemetry service..."
+            text = "Waiting for S1Scope Node..."
         }
         group.addView(canCaptureStatusText)
         refreshCanCaptureStatus()
