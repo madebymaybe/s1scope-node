@@ -355,7 +355,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(qrSize, LinearLayout.LayoutParams.WRAP_CONTENT)
             pairingQr = ImageView(this@MainActivity).apply {
-                contentDescription = "Home Assistant pairing QR code"
+                contentDescription = "Pairing QR code"
                 layoutParams = LinearLayout.LayoutParams(qrSize, qrSize)
             }
             addView(pairingQr)
@@ -403,7 +403,7 @@ class MainActivity : Activity() {
             appendLine("API host: ${host.ifBlank { "discover via mDNS" }}")
             appendLine("API port: 8765")
             appendLine()
-            appendLine("S1Scope Mobile pairing code:")
+            appendLine("Pairing code:")
             appendLine(pairingCode)
             appendLine()
             appendLine("Scan the QR with S1Scope Mobile, or enter this code")
