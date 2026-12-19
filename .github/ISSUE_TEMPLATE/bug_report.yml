@@ -1,0 +1,75 @@
+name: Bug report
+description: Report a problem with S1Scope Node
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping test S1Scope! Please remove API keys, pairing codes,
+        relay private keys, backup files, and personal data from logs and
+        screenshots before posting. For security issues, use the private
+        reporting link above instead of a public issue.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - S1Scope Node app (pairing, provisioning, QR)
+        - Discovery or LAN connection
+        - Relay/local sync
+        - BLE lock/unlock (experimental)
+        - Home Assistant interop
+        - Build or release
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Tell us what went wrong.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include what you did just before the problem appeared.
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect to happen?
+    validations:
+      required: true
+  - type: input
+    id: app-version
+    attributes:
+      label: App version (if applicable)
+      description: For example 0.1.2 (versionCode 3) or 0.3.8 (versionCode 10).
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Phone/Android version, scooter model/firmware, local Wi-Fi or relay, if relevant.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots (optional)
+      description: Redact API keys, pairing codes, relay secrets, and personal data.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I checked the user guide/FAQ and searched existing issues.
+          required: true
+        - label: I removed API keys, pairing codes, relay secrets, and personal data.
+          required: true

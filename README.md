@@ -59,6 +59,25 @@ The workflow checks the public `s1scope-protocol` repository out next to this
 repository; it needs no repository secrets. GitHub Actions cannot be run
 locally; use the Gradle commands above.
 
+### Release build and signing
+
+Release builds use the existing stable node key so installed head units can
+update without uninstalling. Configure it through environment variables (never
+commit the key or passwords):
+
+```text
+OLA_RELEASE_KEYSTORE=/path/to/ola-ha-release.p12
+OLA_RELEASE_KEYSTORE_PASSWORD=...
+OLA_RELEASE_KEY_ALIAS=ola-ha-release
+OLA_RELEASE_KEY_PASSWORD=...
+```
+
+Back up the keystore and password separately; losing them prevents shipping
+updates to existing release installs. Bump `versionCode` and `versionName` for
+each release, run `.\gradlew.bat :app:testDebugUnitTest :app:assembleRelease`,
+and publish from this repository as
+`s1scope-node-<version>-scooter.apk` with a matching `.sha256` file.
+
 ## S1Scope Mobile sync settings
 
 The activity also shows a **S1Scope Mobile sync settings** section, separate from

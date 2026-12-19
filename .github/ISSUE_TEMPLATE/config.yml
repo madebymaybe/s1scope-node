@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: S1Scope user guide and FAQ
+    url: https://madebymaybe.github.io/ola-ha-companion/
+    about: Setup guides, downloads, and common questions.
+  - name: Report a security vulnerability privately
+    url: https://github.com/madebymaybe/s1scope-node/security/advisories/new
+    about: Please do not post security issues, keys, or pairing codes in public issues.
