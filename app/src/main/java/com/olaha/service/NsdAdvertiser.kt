@@ -39,7 +39,7 @@ class NsdAdvertiser(context: Context) {
         if (registered) return
         acquireMulticastLock()
         val info = NsdServiceInfo().apply {
-            serviceName = "OlaHA Telemetry Service"
+            serviceName = "S1Scope Node"
             serviceType = SERVICE_TYPE
             port = 8765
             setAttribute("api", "1")
