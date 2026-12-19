@@ -55,12 +55,9 @@ The GitHub Actions workflow
 `main` and on pull requests with JDK 25 (Temurin), the Android SDK (platform 37)
 and Gradle caching. It executes `:app:assembleDebug :app:testDebugUnitTest`.
 
-Because the protocol is a composite build from a private repository, the
-workflow checks `s1scope-protocol` out next to this repository and needs a
-repository secret named **`S1SCOPE_PROTOCOL_TOKEN`**: a repo-scoped personal
-access token with read access to `madebymaybe/s1scope-protocol`. Without it the
-job stops with an explicit "missing token" error instead of failing inside
-Gradle. GitHub Actions cannot be run locally; use the Gradle commands above.
+The workflow checks the public `s1scope-protocol` repository out next to this
+repository; it needs no repository secrets. GitHub Actions cannot be run
+locally; use the Gradle commands above.
 
 ## S1Scope Mobile sync settings
 

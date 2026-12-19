@@ -16,9 +16,6 @@ jobs:
   app:
     name: App (JDK 25, Android SDK 37)
     runs-on: ubuntu-latest
-    env:
-      # Job-level env so the token can be tested in step-level `if` conditions.
-      S1SCOPE_PROTOCOL_TOKEN: ${{ secrets.S1SCOPE_PROTOCOL_TOKEN }}
     steps:
       # settings.gradle.kts does includeBuild("../s1scope-protocol"), so the
       # protocol repository must sit next to this checkout.
@@ -27,19 +24,11 @@ jobs:
         with:
           path: s1scope-node
 
-      - name: Check out s1scope-protocol (private, sibling)
-        if: env.S1SCOPE_PROTOCOL_TOKEN != ''
+      - name: Check out s1scope-protocol (sibling)
         uses: actions/checkout@v4
         with:
           repository: madebymaybe/s1scope-protocol
-          token: ${{ secrets.S1SCOPE_PROTOCOL_TOKEN }}
           path: s1scope-protocol
-
-      - name: Explain missing S1SCOPE_PROTOCOL_TOKEN
-        if: env.S1SCOPE_PROTOCOL_TOKEN == ''
-        run: |
-          echo "::error title=Missing S1SCOPE_PROTOCOL_TOKEN::The private s1scope-protocol repository cannot be checked out. Configure a repository secret named S1SCOPE_PROTOCOL_TOKEN (a PAT with read access to madebymaybe/s1scope-protocol), then re-run this workflow."
-          exit 1
 
       - name: Set up JDK 25
         uses: actions/setup-java@v4
