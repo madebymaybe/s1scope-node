@@ -129,6 +129,45 @@ class LiveTelemetryPublisherTest {
     }
 
     @Test
+    fun encryptedFrameDecryptsOnlyForTheConfiguredPhone() {
+        val crypto = com.olaha.protocol.SodiumCrypto()
+        val phoneKeys = com.olaha.protocol.RelayAuth.generateKeyPair()
+        val scooterKeys = com.olaha.protocol.RelayAuth.generateKeyPair()
+        val publisher = LiveTelemetryPublisher(
+            scooterId = scooterId,
+            stateJson = { "{\"speed_kmh\":21.5}" },
+            latestSequence = { 42L },
+            wallClock = { 1_700_000_000_000L },
+            crypto = crypto,
+            scooterIdentityPrivateKey = scooterKeys.privateKey,
+            phoneIdentityPublicKey = { phoneKeys.publicKey },
+        )
+
+        val live = publisher.buildFrame(phoneId).liveTelemetry
+        assertEquals(com.olaha.protocol.LiveTelemetryEnvelope.PAYLOAD_VERSION, live.payloadVersion)
+        assertEquals(42L, live.latestSequence)
+
+        val header = com.olaha.protocol.LiveTelemetryEnvelope.Header(
+            payloadVersion = live.payloadVersion,
+            scooterId = scooterId.bytes,
+            phoneId = phoneId,
+            sentAtUnixMs = live.sentAtUnixMs,
+            latestSequence = live.latestSequence,
+        )
+        val shared = crypto.x25519(phoneKeys.privateKey, scooterKeys.publicKey)
+        val key = com.olaha.protocol.LiveTelemetryEnvelope.key(crypto, shared, scooterId.bytes, phoneId)
+        val decrypted = com.olaha.protocol.LiveTelemetryEnvelope.decrypt(
+            crypto, header, key, live.payload.toByteArray(),
+        )
+        assertEquals("{\"speed_kmh\":21.5}", String(decrypted, Charsets.UTF_8))
+
+        // A broadcast frame has no single recipient, so it stays plaintext v1.
+        val broadcast = publisher.buildFrame(null).liveTelemetry
+        assertEquals(LiveTelemetryPublisher.PAYLOAD_VERSION, broadcast.payloadVersion)
+        assertEquals("{\"speed_kmh\":21.5}", broadcast.payload.toStringUtf8())
+    }
+
+    @Test
     fun transportFailurePropagatesFromPublishOnceForTheCallerToContain() {
         val publisher = publisher(locatedState())
         assertThrows(IOException::class.java) {

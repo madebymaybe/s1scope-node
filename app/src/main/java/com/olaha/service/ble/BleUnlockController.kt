@@ -183,6 +183,15 @@ class BleUnlockController(
     /** One departure-lock attempt per absence. */
     @Volatile private var departureLockAttempted = false
 
+    /**
+     * Dwell acquisition diagnostics: when the current run of valid-token
+     * samples started and how many have been seen, so the log can say how
+     * long proximity unlock actually took to trigger.
+     */
+    @Volatile private var dwellRunStartMs = 0L
+    @Volatile private var dwellSampleCount = 0
+    @Volatile private var lastDwellSampleMs = 0L
+
     /** Periodic departure check, running only while proximity scanning. */
     private val proximityDepartureCheck = object : Runnable {
         override fun run() {
@@ -740,6 +749,8 @@ class BleUnlockController(
             // unlock it again until the phone has been away once.
             proximitySuppressed = true
             proximityGate.reset()
+            dwellRunStartMs = 0L
+            dwellSampleCount = 0
         }
         Log.i(TAG, "BLE lock actuator result: source=$source result=$actuatorResult")
         val code = resultCodeForActuator(actuatorResult)
@@ -867,9 +878,13 @@ class BleUnlockController(
         }.also { advertiseCallback = it }
 
         try {
+            // Balanced (not low-power) connectable advertising: the phone has
+            // to discover and connect for connection unlock, and a 1 s
+            // low-power advert interval made that feel slow. The head unit is
+            // powered, so the radio cost is fine.
             val settings = AdvertiseSettings.Builder()
-                .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_POWER)
-                .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_LOW)
+                .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
+                .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
                 .setConnectable(true)
                 .setTimeout(0)
                 .build()
@@ -1045,10 +1060,31 @@ class BleUnlockController(
             // the scooter must not immediately undo the lock.
             if (proximitySuppressed) return
 
+            if (dwellRunStartMs == 0L || nowMs - lastDwellSampleMs > ProximityGate.WINDOW_MS) {
+                dwellRunStartMs = nowMs
+                dwellSampleCount = 0
+            }
+            dwellSampleCount++
+            lastDwellSampleMs = nowMs
+
             if (proximityGate.feed(validToken = true, rssi = result.rssi, nowMs = nowMs)) {
+                val dwellMs = nowMs - dwellRunStartMs
+                Log.i(
+                    TAG,
+                    "proximity dwell satisfied: $dwellSampleCount valid samples over ${dwellMs}ms " +
+                        "(last rssi=${result.rssi})"
+                )
                 val code = evaluateAndActuate(
                     source = UnlockSource.PROXIMITY, nowMs = nowMs, authOk = true
                 )
+                Log.i(
+                    TAG,
+                    "proximity acquisition total: ${nowMs - dwellRunStartMs}ms dwell + " +
+                        "${clockMs() - nowMs}ms actuation = code $code"
+                )
+                dwellRunStartMs = 0L
+                dwellSampleCount = 0
+                lastDwellSampleMs = 0L
                 notifyStatus(code)
             }
         } catch (error: SecurityException) {

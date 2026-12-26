@@ -77,6 +77,13 @@ class ApiServer(
         (CompanionProvisionRequest) -> CompanionProvisionOutcome
     ) = { CompanionProvisionOutcome.Invalid("provisioning_unavailable") },
     private val onReady: () -> Unit,
+    /**
+     * The scooter's public routing identity: `(scooter_id_hex, identity_public_key_hex)`.
+     * Returned in the companion-provision response so the phone can pin the
+     * scooter's X25519 key and encrypt/decrypt sync batches end-to-end.
+     * Public values only; null leaves the fields out of the response.
+     */
+    private val companionIdentityHex: () -> Pair<String, String>? = { null },
     private val port: Int = 8765,
     private val readTimeoutMs: Int = READ_TIMEOUT_MS,
     private val requestDeadlineNanos: Long = REQUEST_DEADLINE_NANOS
@@ -464,6 +471,7 @@ class ApiServer(
                                     relayTls = json.optBoolean("relay_tls", false),
                                     syncEnabled = json.optBoolean("sync_enabled", false),
                                     localSyncEnabled = json.optBoolean("local_sync_enabled", false),
+                                    envelopeV2 = json.optBoolean("envelope_v2", false),
                                 )
                                 when (
                                     val outcome = runCatching {
@@ -477,10 +485,14 @@ class ApiServer(
                                                 "epoch=${outcome.config.relayKeyEpoch}"
                                         )
                                         status = "200 OK"
-                                        responseBody = JSONObject()
+                                        val body = JSONObject()
                                             .put("ok", true)
                                             .put("relay_key_epoch", outcome.config.relayKeyEpoch)
-                                            .toString()
+                                        companionIdentityHex()?.let { (scooterIdHex, publicKeyHex) ->
+                                            body.put("scooter_id_hex", scooterIdHex)
+                                            body.put("scooter_identity_public_key_hex", publicKeyHex)
+                                        }
+                                        responseBody = body.toString()
                                     }
                                     CompanionProvisionOutcome.RollbackRejected -> {
                                         Log.w(TAG, "companion provisioning rejected: epoch rollback")

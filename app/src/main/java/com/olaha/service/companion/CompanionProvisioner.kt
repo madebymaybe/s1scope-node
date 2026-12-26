@@ -19,6 +19,12 @@ data class CompanionProvisionRequest(
     val relayTls: Boolean = false,
     val syncEnabled: Boolean = false,
     val localSyncEnabled: Boolean = false,
+    /**
+     * True when the provisioning phone understands [com.olaha.protocol.BatchEnvelope]
+     * (v2) batches and encrypted live telemetry. Older phones omit the field
+     * (default false) and keep receiving the plaintext development envelope.
+     */
+    val envelopeV2: Boolean = false,
 )
 
 /** Outcome of [CompanionProvisioner.applyTo]; the config is never mutated on rejection. */
@@ -89,6 +95,7 @@ object CompanionProvisioner {
                 relayTls = request.relayTls,
                 syncEnabled = request.syncEnabled,
                 localSyncEnabled = request.localSyncEnabled,
+                phoneEnvelopeV2 = request.envelopeV2,
             ).sanitized()
         )
     }

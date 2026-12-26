@@ -132,10 +132,12 @@ class LocalPhoneRelayService(
     private val wallClock: () -> Long = System::currentTimeMillis,
     private val randomBytes: (Int) -> ByteArray = { size ->
         ByteArray(size).also { java.security.SecureRandom().nextBytes(it) }
-    }
+    },
+    /** Seals batches for the phone; default keeps the legacy dev envelope for tests. */
+    private val batchEncoder: BatchEncoder = DevBatchEncoder,
 ) : PhoneRelayGrpcKt.PhoneRelayCoroutineImplBase() {
 
-    private val planner = SyncBatchPlanner(records, state, randomBytes)
+    private val planner = SyncBatchPlanner(records, state, randomBytes, encoder = batchEncoder)
     private val ackHandler = SyncAckHandler(state, records, ackVerifier, {
         config().syncDeleteOnUnverifiedAck
     }, advanceDeliveryOnUnverifiedAck = true)

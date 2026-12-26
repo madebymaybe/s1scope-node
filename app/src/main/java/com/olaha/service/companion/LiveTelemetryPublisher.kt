@@ -1,7 +1,9 @@
 package com.olaha.service.companion
 
 import com.google.protobuf.ByteString
+import com.olaha.protocol.LiveTelemetryEnvelope
 import com.olaha.protocol.ScooterId
+import com.olaha.protocol.SodiumCrypto
 import com.olaha.sync.v1.LiveTelemetryFrame
 import com.olaha.sync.v1.ScooterFrame
 
@@ -18,10 +20,13 @@ import com.olaha.sync.v1.ScooterFrame
  *   only (the newest queued sequence at publication time). Nothing here reads
  *   or advances `A_phone`, `A_relay`, or the reclaim watermark `W`, and no
  *   caller may treat a sent live frame as an ack or completeness evidence.
- * - Payload v1 is opaque to the relay: UTF-8 JSON identical in shape to
- *   `GET /api/v1/state`, i.e. exactly what `StateStore.json()` produces
- *   (including GPS `latitude`/`longitude` when a fix has been applied).
- *   The payload is never logged.
+ * - Payload is opaque to the relay. When the paired phone has advertised
+ *   envelope v2 (and the scooter identity key + phone identity public key are
+ *   available) the payload is `nonce || ChaCha20-Poly1305(JSON)` under the
+ *   static-static X25519-derived key ([LiveTelemetryEnvelope]) and
+ *   `payload_version` is 2. Otherwise the legacy plaintext UTF-8 JSON
+ *   (identical in shape to `GET /api/v1/state`, `payload_version` 1) is sent
+ *   so an older phone app keeps working. The payload is never logged.
  *
  * Failure behaviour: [publishOnce] lets provider/transport failures propagate
  * to its caller. [CompanionSyncClient] is that caller and contains them per
@@ -38,27 +43,57 @@ class LiveTelemetryPublisher(
     private val stateJson: () -> String,
     /** Newest queued record sequence; informational only, never a watermark. */
     private val latestSequence: () -> Long,
-    private val wallClock: () -> Long = System::currentTimeMillis
+    private val wallClock: () -> Long = System::currentTimeMillis,
+    private val crypto: SodiumCrypto = SodiumCrypto(),
+    /** Scooter identity private key for live-frame encryption; null = plaintext only. */
+    private val scooterIdentityPrivateKey: ByteArray? = null,
+    /**
+     * Phone identity public key to encrypt for, read per frame. Returns null
+     * until the phone has advertised envelope v2 (or when unconfigured), so
+     * old phones keep receiving plaintext v1 frames.
+     */
+    private val phoneIdentityPublicKey: () -> ByteArray? = { null },
 ) {
     /**
      * Builds one `ScooterFrame.live_telemetry`. A null/empty [phoneId] means
      * broadcast to every currently-connected phone registered for this
      * scooter (relay drops the frame when none is connected); a non-empty id
-     * addresses only that phone.
+     * addresses only that phone. Encryption needs a single recipient, so a
+     * broadcast (no phone id) always stays plaintext v1.
      */
-    fun buildFrame(phoneId: ByteArray?, sentAtUnixMs: Long = wallClock()): ScooterFrame =
-        ScooterFrame.newBuilder()
-            .setLiveTelemetry(
-                LiveTelemetryFrame.newBuilder()
-                    .setScooterId(ByteString.copyFrom(scooterId.bytes))
-                    .setPhoneId(ByteString.copyFrom(phoneId ?: ByteArray(0)))
-                    .setSentAtUnixMs(sentAtUnixMs.coerceAtLeast(0L))
-                    .setLatestSequence(latestSequence().coerceAtLeast(0L))
-                    .setPayload(ByteString.copyFrom(stateJson().toByteArray(Charsets.UTF_8)))
-                    .setPayloadVersion(PAYLOAD_VERSION)
-                    .build()
+    fun buildFrame(phoneId: ByteArray?, sentAtUnixMs: Long = wallClock()): ScooterFrame {
+        val sentAt = sentAtUnixMs.coerceAtLeast(0L)
+        val sequence = latestSequence().coerceAtLeast(0L)
+        val recipient = phoneId ?: ByteArray(0)
+        val json = stateJson().toByteArray(Charsets.UTF_8)
+        val frame = LiveTelemetryFrame.newBuilder()
+            .setScooterId(ByteString.copyFrom(scooterId.bytes))
+            .setPhoneId(ByteString.copyFrom(recipient))
+            .setSentAtUnixMs(sentAt)
+            .setLatestSequence(sequence)
+        val privateKey = scooterIdentityPrivateKey
+        val phonePublicKey = phoneIdentityPublicKey()
+        if (privateKey != null && phonePublicKey != null && recipient.size == 16) {
+            val shared = crypto.x25519(privateKey, phonePublicKey)
+            val key = LiveTelemetryEnvelope.key(crypto, shared, scooterId.bytes, recipient)
+            val header = LiveTelemetryEnvelope.Header(
+                payloadVersion = LiveTelemetryEnvelope.PAYLOAD_VERSION,
+                scooterId = scooterId.bytes,
+                phoneId = recipient,
+                sentAtUnixMs = sentAt,
+                latestSequence = sequence,
             )
-            .build()
+            val payload = LiveTelemetryEnvelope.encrypt(crypto, header, key, json)
+            frame
+                .setPayload(ByteString.copyFrom(payload))
+                .setPayloadVersion(LiveTelemetryEnvelope.PAYLOAD_VERSION)
+        } else {
+            frame
+                .setPayload(ByteString.copyFrom(json))
+                .setPayloadVersion(PAYLOAD_VERSION)
+        }
+        return ScooterFrame.newBuilder().setLiveTelemetry(frame.build()).build()
+    }
 
     /**
      * Builds one frame and hands it to [connection] exactly once. No retry:
@@ -73,7 +108,7 @@ class LiveTelemetryPublisher(
     }
 
     companion object {
-        /** Payload v1: UTF-8 JSON shaped like `GET /api/v1/state`. */
-        const val PAYLOAD_VERSION = 1
+        /** Plaintext payload v1: UTF-8 JSON shaped like `GET /api/v1/state`. */
+        const val PAYLOAD_VERSION = LiveTelemetryEnvelope.PLAINTEXT_PAYLOAD_VERSION
     }
 }

@@ -24,6 +24,7 @@ import com.olaha.service.companion.CompanionProvisionOutcome
 import com.olaha.service.companion.CompanionProvisioner
 import com.olaha.service.companion.CompanionSampler
 import com.olaha.service.companion.CompanionSyncClient
+import com.olaha.service.companion.ConfiguredBatchEncoder
 import com.olaha.service.companion.DeliveryPolicy
 import com.olaha.service.companion.GrpcRelayTransport
 import com.olaha.service.companion.LocalPhoneRelayService
@@ -171,6 +172,14 @@ class TelemetryService : Service() {
                     }
                     else -> outcome
                 }
+            },
+            // Public routing identity returned with a successful provision so
+            // the phone can pin the scooter's X25519 key for end-to-end
+            // encryption. Read fresh (identity is stable after first use).
+            companionIdentityHex = {
+                val companionStore = CompanionConfigStore(this)
+                companionStore.scooterId().toHex() to
+                    CompanionEncoding.toHex(companionStore.relayIdentity().publicKey)
             },
             onReady = {
                 nsd = NsdAdvertiser(this).also { it.start() }
@@ -430,7 +439,13 @@ class TelemetryService : Service() {
             ),
             scooterId = scooterId,
             config = { config },
-            deliveryPolicy = deliveryPolicy
+            deliveryPolicy = deliveryPolicy,
+            // Same end-to-end encryption policy as the relay path: v2 once
+            // the phone advertised it, plaintext dev envelope before that.
+            batchEncoder = ConfiguredBatchEncoder(
+                scooterIdentityPrivateKey = store.relayIdentity().privateKey,
+                config = { config },
+            ),
         )
         val server = LocalSyncServer(
             service = service,

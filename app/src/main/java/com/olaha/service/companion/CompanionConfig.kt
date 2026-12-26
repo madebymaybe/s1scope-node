@@ -89,7 +89,16 @@ data class CompanionConfig(
      * rotation delivered by a newer app release. 0 means never provisioned
      * by a phone (manual entry only).
      */
-    val relayKeyEpoch: Int = 0
+    val relayKeyEpoch: Int = 0,
+
+    /**
+     * True once the paired phone has advertised (via companion provisioning)
+     * that it can decrypt [com.olaha.protocol.BatchEnvelope] batches and
+     * [com.olaha.protocol.LiveTelemetryEnvelope] frames. Until then the node
+     * keeps the plaintext development envelope so an older phone app keeps
+     * syncing. Set only by provisioning — never guessed from the phone id.
+     */
+    val phoneEnvelopeV2: Boolean = false
 ) {
     /** Clamps values loaded from storage to sane bounds instead of trusting them. */
     fun sanitized(): CompanionConfig = copy(
@@ -113,7 +122,8 @@ data class CompanionConfig(
             MIN_LIVE_INTERVAL_MS,
             MAX_LIVE_INTERVAL_MS
         ),
-        localSyncPort = if (localSyncPort in 1..65535) localSyncPort else DEFAULT_LOCAL_SYNC_PORT
+        localSyncPort = if (localSyncPort in 1..65535) localSyncPort else DEFAULT_LOCAL_SYNC_PORT,
+        phoneEnvelopeV2 = phoneEnvelopeV2
     )
 
     /** The retention window in milliseconds, derived from [retentionDays]. */
@@ -248,7 +258,8 @@ class CompanionConfigStore(context: Context) {
         localSyncPort = prefs.getInt(
             KEY_LOCAL_SYNC_PORT,
             CompanionConfig.DEFAULT_LOCAL_SYNC_PORT
-        )
+        ),
+        phoneEnvelopeV2 = prefs.getBoolean(KEY_PHONE_ENVELOPE_V2, false)
     ).sanitized()
 
     fun save(config: CompanionConfig) {
@@ -277,6 +288,7 @@ class CompanionConfigStore(context: Context) {
             .putBoolean(KEY_SYNC_DELETE_UNVERIFIED, clean.syncDeleteOnUnverifiedAck)
             .putBoolean(KEY_LOCAL_SYNC_ENABLED, clean.localSyncEnabled)
             .putInt(KEY_LOCAL_SYNC_PORT, clean.localSyncPort)
+            .putBoolean(KEY_PHONE_ENVELOPE_V2, clean.phoneEnvelopeV2)
             .apply()
     }
 
@@ -356,6 +368,7 @@ class CompanionConfigStore(context: Context) {
         private const val KEY_SYNC_DELETE_UNVERIFIED = "sync_delete_on_unverified_ack"
         private const val KEY_LOCAL_SYNC_ENABLED = "local_sync_enabled"
         private const val KEY_LOCAL_SYNC_PORT = "local_sync_port"
+        private const val KEY_PHONE_ENVELOPE_V2 = "phone_envelope_v2"
         private val RELAY_IDENTITY_LOCK = Any()
     }
 }

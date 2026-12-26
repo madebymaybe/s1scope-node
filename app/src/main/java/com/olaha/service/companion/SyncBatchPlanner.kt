@@ -155,7 +155,9 @@ internal class SyncAckHandler(
 internal class SyncBatchPlanner(
     private val records: RecordSource,
     private val state: SyncStateStore,
-    private val randomBytes: (Int) -> ByteArray
+    private val randomBytes: (Int) -> ByteArray,
+    /** Seals the plaintext record container; default keeps the legacy dev envelope. */
+    private val encoder: BatchEncoder = DevBatchEncoder,
 ) {
     fun next(maxRecords: Int, maxBytes: Long): SyncStateStore.PendingBatch? {
         val pending = state.pending()
@@ -170,18 +172,27 @@ internal class SyncBatchPlanner(
         val selected = records.readBatch(from, maxRecords, maxBytes)
         if (selected.isEmpty()) return null
         val first = selected.first()
-        val batch = SyncStateStore.PendingBatch(
-            batchId = randomBytes(BATCH_ID_BYTES),
+        val batchId = randomBytes(BATCH_ID_BYTES)
+        val isGap = first.kind == RecordKind.GAP
+        val kind = if (isGap) BatchKind.BATCH_KIND_GAP else BatchKind.BATCH_KIND_TELEMETRY
+        val kindNumber = if (isGap) BatchKind.BATCH_KIND_GAP_VALUE else BatchKind.BATCH_KIND_TELEMETRY_VALUE
+        val plaintext = DevEnvelope.encode(selected)
+        val encoded = encoder.encode(
+            batchId = batchId,
+            scooterId = first.scooterId.bytes,
             firstSequence = first.sequence,
             lastSequence = selected.last().sequence,
-            kind = if (first.kind == RecordKind.GAP) {
-                BatchKind.BATCH_KIND_GAP
-            } else {
-                BatchKind.BATCH_KIND_TELEMETRY
-            },
-            envelopeVersion = DevEnvelope.VERSION,
+            kind = kindNumber,
+            plaintext = plaintext,
+        )
+        val batch = SyncStateStore.PendingBatch(
+            batchId = batchId,
+            firstSequence = first.sequence,
+            lastSequence = selected.last().sequence,
+            kind = kind,
+            envelopeVersion = encoded.envelopeVersion,
             recordCount = selected.size,
-            ciphertext = DevEnvelope.encode(selected)
+            ciphertext = encoded.ciphertext
         )
         state.savePending(batch)
         return batch

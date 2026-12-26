@@ -174,12 +174,25 @@ class CompanionSyncClient(
             lastAckWallClockMillis = state.lastAckedAtMillis.takeIf { it > 0 }
         )
     )
-    private val planner = SyncBatchPlanner(records, state, randomBytes)
+    private val planner = SyncBatchPlanner(
+        records,
+        state,
+        randomBytes,
+        encoder = ConfiguredBatchEncoder(
+            scooterIdentityPrivateKey = identity?.privateKey,
+            config = config,
+        ),
+    )
     private val livePublisher = LiveTelemetryPublisher(
         scooterId = scooterId,
         stateJson = liveStateJson,
         latestSequence = { records.newestSequence() },
-        wallClock = wallClock
+        wallClock = wallClock,
+        scooterIdentityPrivateKey = identity?.privateKey,
+        phoneIdentityPublicKey = {
+            val cfg = config()
+            if (cfg.phoneEnvelopeV2) cfg.phoneIdentityPublicKeyBytes() else null
+        },
     )
     private val ackHandler = SyncAckHandler(
         state, records, ackVerifier,
