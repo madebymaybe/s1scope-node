@@ -54,6 +54,17 @@ work is distributed under GPL-3.0.
    here: this project exposes a read-only HTTP API for Home Assistant. It does
    not replace the dashboard, and it never sends commands to the scooter.
 
+3. libsodium, Lazysodium, and JNA (third-party libraries used for crypto)
+   - libsodium (ISC License): https://github.com/jedisct1/libsodium
+     Prebuilt libsodium.so for Android ABIs is packaged under
+     app/src/main/jniLibs (taken from the lazysodium-android 5.2.0
+     distribution) so the JVM crypto bindings load it as a system library.
+   - Lazysodium (MPL-2.0): https://github.com/terl/lazysodium-java
+   - JNA (LGPL-2.1-or-later or Apache-2.0): https://github.com/java-native-access/jna
+     Android AAR provides libjnidispatch.so per ABI.
+   Used for the end-to-end encryption primitives (X25519, BLAKE2b,
+   ChaCha20-Poly1305) via the shared protocol module.
+
 Modifications statement
 -----------------------
 This is a new implementation in Python and Kotlin, written to be read-only.

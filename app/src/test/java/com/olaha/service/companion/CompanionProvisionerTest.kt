@@ -20,7 +20,7 @@ class CompanionProvisionerTest {
         relayTls: Boolean = true,
         syncEnabled: Boolean = true,
         localSyncEnabled: Boolean = true,
-        envelopeV2: Boolean = false,
+        envelopeV2Native: Boolean = false,
     ) = CompanionProvisionRequest(
         phoneIdHex = phoneIdHex,
         phoneIdentityPublicKeyHex = phoneIdentityPublicKeyHex,
@@ -31,17 +31,24 @@ class CompanionProvisionerTest {
         relayTls = relayTls,
         syncEnabled = syncEnabled,
         localSyncEnabled = localSyncEnabled,
-        envelopeV2 = envelopeV2,
+        envelopeV2Native = envelopeV2Native,
     )
 
     @Test
     fun envelopeV2CapabilityFollowsTheProvisioningRequest() {
-        val applied = CompanionProvisioner.applyTo(current(epoch = 0), request(epoch = 1, envelopeV2 = true))
+        val applied = CompanionProvisioner.applyTo(
+            current(epoch = 0),
+            request(epoch = 1, envelopeV2Native = true),
+        )
         assertTrue(applied is CompanionProvisionOutcome.Applied)
         assertTrue((applied as CompanionProvisionOutcome.Applied).config.phoneEnvelopeV2)
 
-        // An older phone that omits the flag gets the legacy plaintext envelope.
-        val legacy = CompanionProvisioner.applyTo(applied.config, request(epoch = 1, envelopeV2 = false))
+        // An older phone (or Mobile <= 0.2.2, which cannot load libsodium on
+        // Android) gets the legacy plaintext envelope.
+        val legacy = CompanionProvisioner.applyTo(
+            applied.config,
+            request(epoch = 1, envelopeV2Native = false),
+        )
         assertTrue(legacy is CompanionProvisionOutcome.Applied)
         assertTrue(!(legacy as CompanionProvisionOutcome.Applied).config.phoneEnvelopeV2)
     }

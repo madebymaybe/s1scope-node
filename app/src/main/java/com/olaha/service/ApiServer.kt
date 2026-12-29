@@ -471,7 +471,9 @@ class ApiServer(
                                     relayTls = json.optBoolean("relay_tls", false),
                                     syncEnabled = json.optBoolean("sync_enabled", false),
                                     localSyncEnabled = json.optBoolean("local_sync_enabled", false),
-                                    envelopeV2 = json.optBoolean("envelope_v2", false),
+                                    // Only phones whose Android build can load
+                                    // libsodium send this (Mobile 0.2.3+).
+                                    envelopeV2Native = json.optBoolean("envelope_v2_native", false),
                                 )
                                 when (
                                     val outcome = runCatching {

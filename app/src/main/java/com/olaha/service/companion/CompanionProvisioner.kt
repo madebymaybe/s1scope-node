@@ -21,10 +21,13 @@ data class CompanionProvisionRequest(
     val localSyncEnabled: Boolean = false,
     /**
      * True when the provisioning phone understands [com.olaha.protocol.BatchEnvelope]
-     * (v2) batches and encrypted live telemetry. Older phones omit the field
-     * (default false) and keep receiving the plaintext development envelope.
+     * (v2) batches and encrypted live telemetry AND its Android build can
+     * actually load libsodium (sent as `envelope_v2_native`). Phones up to
+     * Mobile 0.2.2 sent only `envelope_v2` without a working native crypto
+     * bridge on Android, so the node keeps the plaintext development
+     * envelope for them.
      */
-    val envelopeV2: Boolean = false,
+    val envelopeV2Native: Boolean = false,
 )
 
 /** Outcome of [CompanionProvisioner.applyTo]; the config is never mutated on rejection. */
@@ -95,7 +98,7 @@ object CompanionProvisioner {
                 relayTls = request.relayTls,
                 syncEnabled = request.syncEnabled,
                 localSyncEnabled = request.localSyncEnabled,
-                phoneEnvelopeV2 = request.envelopeV2,
+                phoneEnvelopeV2 = request.envelopeV2Native,
             ).sanitized()
         )
     }

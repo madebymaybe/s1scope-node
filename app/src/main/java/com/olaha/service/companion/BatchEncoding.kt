@@ -46,10 +46,16 @@ object DevBatchEncoder : BatchEncoder {
  * retries).
  */
 class ConfiguredBatchEncoder(
-    private val crypto: SodiumCrypto = SodiumCrypto(),
+    private val crypto: SodiumCrypto? = null,
     private val scooterIdentityPrivateKey: ByteArray?,
     private val config: () -> CompanionConfig,
 ) : BatchEncoder {
+    // Lazy: the native libsodium bridge is only needed once a v2-capable phone
+    // is configured. Constructing the sync client must never depend on the
+    // native library loading successfully.
+    private val sodium: SodiumCrypto by lazy(LazyThreadSafetyMode.NONE) {
+        crypto ?: SodiumCrypto()
+    }
     override fun encode(
         batchId: ByteArray,
         scooterId: ByteArray,
@@ -75,7 +81,7 @@ class ConfiguredBatchEncoder(
             kind = kind,
         )
         val sealed = BatchEnvelope.encrypt(
-            crypto = crypto,
+            crypto = sodium,
             header = header,
             scooterIdentityPrivateKey = privateKey,
             phoneIdentityPublicKey = phonePublicKey,

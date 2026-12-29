@@ -14,8 +14,8 @@ android {
         applicationId = "com.olaha.telemetry"
         minSdk = 29
         targetSdk = 35
-        versionCode = 11
-        versionName = "0.4.0"
+        versionCode = 12
+        versionName = "0.4.1"
     }
 
     signingConfigs {
@@ -56,7 +56,14 @@ kotlin {
 
 dependencies {
     // Shared record schema / dev envelope, substituted from the ../protocol included build.
-    implementation("com.olaha:OlaCompanionProtocol")
+    // lazysodium-java supplies the JNA bindings (same API on Android); its
+    // desktop JNA jar is excluded below in favour of JNA's Android AAR
+    // (libjnidispatch.so per ABI). libsodium itself is packaged as a JNI lib in
+    // app/src/main/jniLibs so SodiumJava's system-library load finds it.
+    implementation("com.olaha:OlaCompanionProtocol") {
+        exclude(group = "net.java.dev.jna", module = "jna")
+    }
+    implementation("net.java.dev.jna:jna:5.12.1@aar") { isTransitive = false }
     implementation("androidx.core:core-ktx:1.19.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     implementation("com.google.protobuf:protobuf-javalite:4.36.2")
@@ -70,6 +77,9 @@ dependencies {
     implementation("io.grpc:grpc-kotlin-stub:1.5.0")
     implementation("com.google.zxing:core:3.5.3")
 
+    // JVM unit tests run on the host and need the desktop JNA jar (with its
+    // native dispatch library); the Android AAR only carries Android ABIs.
+    testImplementation("net.java.dev.jna:jna:5.12.1") { isTransitive = false }
     testImplementation("junit:junit:4.13.2")
     // Real org.json for the JVM tests instead of the stubbed android.jar one.
     testImplementation("org.json:json:20231013")

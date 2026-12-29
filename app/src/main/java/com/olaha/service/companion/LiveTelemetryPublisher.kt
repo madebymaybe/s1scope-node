@@ -44,7 +44,7 @@ class LiveTelemetryPublisher(
     /** Newest queued record sequence; informational only, never a watermark. */
     private val latestSequence: () -> Long,
     private val wallClock: () -> Long = System::currentTimeMillis,
-    private val crypto: SodiumCrypto = SodiumCrypto(),
+    private val crypto: SodiumCrypto? = null,
     /** Scooter identity private key for live-frame encryption; null = plaintext only. */
     private val scooterIdentityPrivateKey: ByteArray? = null,
     /**
@@ -54,6 +54,12 @@ class LiveTelemetryPublisher(
      */
     private val phoneIdentityPublicKey: () -> ByteArray? = { null },
 ) {
+    // Lazy: native libsodium is only needed for encrypted frames, never for
+    // constructing the publisher (see ConfiguredBatchEncoder).
+    private val sodium: SodiumCrypto by lazy(LazyThreadSafetyMode.NONE) {
+        crypto ?: SodiumCrypto()
+    }
+
     /**
      * Builds one `ScooterFrame.live_telemetry`. A null/empty [phoneId] means
      * broadcast to every currently-connected phone registered for this
@@ -74,8 +80,8 @@ class LiveTelemetryPublisher(
         val privateKey = scooterIdentityPrivateKey
         val phonePublicKey = phoneIdentityPublicKey()
         if (privateKey != null && phonePublicKey != null && recipient.size == 16) {
-            val shared = crypto.x25519(privateKey, phonePublicKey)
-            val key = LiveTelemetryEnvelope.key(crypto, shared, scooterId.bytes, recipient)
+            val shared = sodium.x25519(privateKey, phonePublicKey)
+            val key = LiveTelemetryEnvelope.key(sodium, shared, scooterId.bytes, recipient)
             val header = LiveTelemetryEnvelope.Header(
                 payloadVersion = LiveTelemetryEnvelope.PAYLOAD_VERSION,
                 scooterId = scooterId.bytes,
@@ -83,7 +89,7 @@ class LiveTelemetryPublisher(
                 sentAtUnixMs = sentAt,
                 latestSequence = sequence,
             )
-            val payload = LiveTelemetryEnvelope.encrypt(crypto, header, key, json)
+            val payload = LiveTelemetryEnvelope.encrypt(sodium, header, key, json)
             frame
                 .setPayload(ByteString.copyFrom(payload))
                 .setPayloadVersion(LiveTelemetryEnvelope.PAYLOAD_VERSION)
