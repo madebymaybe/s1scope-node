@@ -368,7 +368,11 @@ class CompanionConfigStore(context: Context) {
         private const val KEY_SYNC_DELETE_UNVERIFIED = "sync_delete_on_unverified_ack"
         private const val KEY_LOCAL_SYNC_ENABLED = "local_sync_enabled"
         private const val KEY_LOCAL_SYNC_PORT = "local_sync_port"
-        private const val KEY_PHONE_ENVELOPE_V2 = "phone_envelope_v2"
+        // Distinct from the pre-0.4.1 "phone_envelope_v2" key: that flag could
+        // have been persisted by a phone <= 0.2.2 (which cannot decrypt v2)
+        // while 0.4.0 was installed, so a stale true must be ignored until a
+        // native-ready phone provisions again.
+        private const val KEY_PHONE_ENVELOPE_V2 = "phone_envelope_v2_native"
         private val RELAY_IDENTITY_LOCK = Any()
     }
 }
